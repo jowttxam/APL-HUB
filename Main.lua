@@ -212,6 +212,7 @@ local DEFAULT_CONFIG = {
 		["Summon"] = true,
 		["Best Team"] = true,
 		["Upgrade Heroes"] = true,
+		["Traits"] = true,
 		["Story"] = true,
 		["Boss Rush"] = true,
 		["Raid"] = true,
@@ -263,7 +264,7 @@ if type(getgenv) == "function" then
 	end
 end
 local config = mergeConfig(DEFAULT_CONFIG, env.APL_Config)
--- Diagnostic mode is enabled by default; do not spend items or start gameplay.
+-- Existing gameplay configuration. Test only in a project you own or are authorized to test.
 local diagnosticOnly = false
 
 local function isEnabled(feature)
@@ -324,13 +325,18 @@ local modulePaths = {
 	Banner = {"Client", "Screens", "BannerUI"},
 	Story = {"Shared", "Story"},
 	Raid = {"Shared", "Raid"},
+	Crests = {"Shared", "Crests"},
 	Rush = {"Shared", "BossRush"},
 	Pets = {"Shared", "Pets"},
 }
 local missing = {}
 local disabledFeatures = {}
 local function unavailable(label, reason)
-	if label == "Banner" then
+	if label == "Crests" then
+		config.Todo["Traits"] = false
+		table.insert(disabledFeatures, "Traits")
+		report("SKIP", "Traits disabled: " .. reason)
+	elseif label == "Banner" then
 		config.Todo["Summon"] = false
 		table.insert(disabledFeatures, "Summon")
 		report("SKIP", "Summon disabled: " .. reason)
@@ -470,6 +476,9 @@ local modeState = {
 }
 
 local lossTimes = {}
+-- Current-session progression, accessible through APL.raidProgress for inspection.
+local raidProgress = { nextDiff = 1, active = nil, loss = nil, complete = false }
+apl.raidProgress = raidProgress
 
 local MODE_MAP = {
 	story = "story",
@@ -539,10 +548,23 @@ local function onBattleEvent(event, payload)
 			modeState.expire = os.clock() + 5
 		end
 	elseif event == "raidend" then
-		if type(payload) == "table" and payload.win == false then
-			lossTimes.raid = os.clock()
+		local attempt = raidProgress.active
+		if attempt and type(payload) == "table" and (not payload.boss or payload.boss == attempt.boss) then
+			local won = payload.result == "win" or payload.win == true
+			local known = payload.result ~= nil or payload.win ~= nil
+			if known then
+				raidProgress.active = nil
+				raidProgress.needsLeave = true
+				if won then
+					raidProgress.loss = nil
+					raidProgress.nextDiff = attempt.diff + 1
+					raidProgress.complete = raidProgress.nextDiff > #(Modules.Raid.Diffs or {})
+				else
+					raidProgress.loss = { diff = attempt.diff, snapshot = attempt.snapshot, checkedAt = os.clock() }
+				end
+				log("raid", won and "won" or "lost", attempt.diff)
+			end
 		end
-		log("raid ended", type(payload) ~= "table" and "" or (tostring(payload.win) or ""))
 		modeState.expire = os.clock() + 5
 	end
 end
@@ -573,6 +595,7 @@ end
 table.insert(apl.conns, battleRemote.OnClientEvent:Connect(onBattleEvent))
 
 local function isIdle()
+	if raidProgress.active then return false end
 	if os.clock() < modeState.lock then
 		return false
 	end
@@ -691,289 +714,354 @@ local function redeemCodes()
 	end
 end
 
-local function rollBanner(isFree)
-	local ok, featured, tierId = pcall(function()
-		return Modules.Banner.FeaturedNow(), Modules.Banner.TierId()
-	end)
-	if not ok then
-		return nil
-	end
-	if isFree then
-		return invokeRemote("Roll", 10, nil, "free", featured, nil)
-	end
-	return invokeRemote("Roll", 10, nil, nil, featured, tierId)
+-- Target pool: front left, front right, back left, back right.
+-- Match both forms so a not-yet-awakened hero still counts as owned.
+local TARGETS = {
+	{ name = "Wrath Shield Hero", role = "tank", aliases = {"Wrath Shield Guardian", "Shield Guardian", "Shield Hero"} },
+	{ name = "Twin Wolf Lord", role = "dps", aliases = {"White Wolf"} },
+	{ name = "Requiem Gangster", role = "healer", aliases = {"Requiem Gangstar", "Golden Gangstar"} },
+	{ name = "King of Curses", role = "dps", aliases = {"Lord of Curses", "Cursed King"} },
+	{ name = "Demon Lord of Tempest", role = "dps", aliases = {"Demon Lord of the Storm", "Demon Lord of the Tempest", "Storm Slime", "Tempest Slime"} },
+	{ name = "Conqueror of Flames", role = "dps", aliases = {"All-Creation Devil", "Devil's Footprints"} },
+	{ name = "Bankai Captain", role = "healer", aliases = {"Unbound Captain", "Braided Captain"} },
+	{ name = "Chief of Kingdom of Science", role = "support", aliases = {"Chief of the Kingdom of Science", "Chief of the Science Village", "Stone World Scientist"} },
+}
+local function normalizeName(value)
+	return tostring(value or ""):lower():gsub("[^%w]", "")
 end
-
+local function matchesTarget(target, name)
+	local key = normalizeName(name)
+	if key == normalizeName(target.name) then return true end
+	for _, alias in ipairs(target.aliases) do
+		if key == normalizeName(alias) then return true end
+	end
+	return false
+end
+local function targetIndex(data, uid)
+	local base = Modules.Defs.Chars and Modules.Defs.Chars[uid]
+	local _, baseForm = pcall(Modules.Defs.Form, uid, false)
+	local _, evolvedForm = pcall(Modules.Defs.Form, uid, true)
+	for i, target in ipairs(TARGETS) do
+		if matchesTarget(target, type(baseForm) == "table" and baseForm.name)
+			or matchesTarget(target, type(evolvedForm) == "table" and evolvedForm.name)
+			or matchesTarget(target, type(base) == "table" and base.name) then
+			return i
+		end
+	end
+end
+local function heroInfo(data, uid)
+	local _, role = pcall(Modules.Defs.Role, uid)
+	local evolved = data.evo and data.evo[uid] == true
+	local _, form = pcall(Modules.Defs.Form, uid, evolved)
+	local base = Modules.Defs.Chars and Modules.Defs.Chars[uid]
+	local idx = targetIndex(data, uid)
+	return { k = uid, p = heroPower(data, uid), target = idx, evolved = evolved,
+		name = type(form) == "table" and form.name or (base and base.name) or tostring(uid),
+		role = idx and TARGETS[idx].role or (type(role) == "string" and role or "dps") }
+end
+local function targetRoster(data)
+	local found = {}
+	for uid in pairs(data.owned or {}) do
+		local hero = heroInfo(data, uid)
+		local old = hero.target and found[hero.target]
+		if hero.target and (not old or hero.p > old.p or (hero.p == old.p and tostring(uid) < tostring(old.k))) then
+			found[hero.target] = hero
+		end
+	end
+	return found
+end
+local function readyRaid(found)
+	for i = 5, 8 do if not found[i] then return false end end
+	return true
+end
+local function allTargets(found)
+	for i = 1, 8 do if not found[i] then return false end end
+	return true
+end
+local function awakenReq(uid)
+	local ok, req = pcall(Modules.Defs.AwakenReq, uid)
+	return ok and type(req) == "table" and req or nil
+end
+local function awakenReserve(data)
+	local amount = 0
+	for _, hero in pairs(targetRoster(data)) do
+		if not hero.evolved then
+			local req = awakenReq(hero.k)
+			-- Unknown prices must not cause accidental spending.
+			if not req then return math.huge end
+			amount = amount + (tonumber(req.gems) or 0)
+		end
+	end
+	return math.max(amount, tonumber(config.GemReserve) or 0)
+end
+local function rollBanner(isFree)
+	-- The standard banner is explicitly "normal", regardless of UI selection.
+	local ok, featured = pcall(Modules.Banner.FeaturedNow)
+	if not ok then return nil end
+	if isFree then return invokeRemote("Roll", 10, nil, "free", featured, nil) end
+	return invokeRemote("Roll", 10, nil, nil, featured, "normal")
+end
 local function autoSummon(data)
 	local okFree, freeLeft = pcall(function()
 		return Modules.Defs.FreeLeft(data, Modules.Banner.Now())
 	end)
-	if okFree and tonumber(freeLeft) and tonumber(freeLeft) <= 0 then
+	if okFree and tonumber(freeLeft) and freeLeft <= 0 then
 		local res = rollBanner(true)
 		log("free summon", res and res.ok, res and res.msg)
 		task.wait(2.2)
 	end
-
-	local okCost, costVal = pcall(function()
-		return Modules.Defs.SummonCost(data, 10, nil, Modules.Banner.Tier())
-	end)
-	local rollCost = (okCost and tonumber(costVal)) or 1000
-
-	for _ = 1, 10 do
-		if not apl.alive then
-			return
-		end
-		local curData = getData()
-		if not curData then
-			return
-		end
-		local gems = tonumber(curData.gems) or 0
-		local reserve = tonumber(config.GemReserve) or 0
-		if gems - reserve < rollCost then
-			return
-		end
-		local res = rollBanner(false)
-		if not (res and res.ok) then
-			log("summon stopped:", res and res.msg)
-			return
-		end
-		local newKeys = {}
-		for _, item in ipairs(res.results or {}) do
-			if item.new then
-				table.insert(newKeys, item.key)
+	-- Re-read each time; newly acquired targets immediately increase the reserve.
+	for _ = 1, 5 do
+		if not apl.alive then return end
+		local current = getData()
+		if not current then return end
+		local okCost, cost = pcall(function()
+			return Modules.Defs.SummonCost(current, 10, nil, Modules.Defs.Tier("normal"))
+		end)
+		cost = okCost and tonumber(cost) or nil
+		if not cost or cost <= 0 then return end
+		local reserve = awakenReserve(current)
+		if (tonumber(current.gems) or 0) - reserve < cost then return end
+		-- Awaken eligible pool units before any further paid rolls.
+		for _, hero in pairs(targetRoster(current)) do
+			if not hero.evolved then
+				local ok, can = pcall(Modules.Defs.CanAwaken, current, hero.k)
+				if ok and can then return end
 			end
 		end
-		log("10x summon", #newKeys > 0 and ("new: " .. table.concat(newKeys, ", ")) or "")
+		local res = rollBanner(false)
+		if not (res and res.ok) then log("summon stopped", res and res.msg) return end
 		task.wait(2.2)
 	end
 end
-
+local function levelOf(data, uid)
+	local ok, lv = pcall(Modules.Defs.LevelOf, data, uid)
+	return ok and tonumber(lv) or 0
+end
+local function orderedTargets(data)
+	local found = targetRoster(data)
+	local list = {}
+	for i = 1, 8 do if found[i] then table.insert(list, found[i]) end end
+	return list
+end
 local function upgradeHeroes(data)
-	for uid, count in pairs(data.dupes or {}) do
-		local left = tonumber(count) or 0
-		local attempts = 0
-		while apl.alive and left > 0 and attempts < 100 do
-			attempts = attempts + 1
-			local res = invokeRemote("Level", "dupe", uid)
-			if not (res and res.ok) then
-				break
+	local cur = data
+	-- Pool units only: try crafting the required medal where the game permits it.
+	for _, hero in ipairs(orderedTargets(cur)) do
+		if not apl.alive then return end
+		if not hero.evolved then
+			local req = awakenReq(hero.k)
+			if req and req.medal and levelOf(cur, hero.k) >= (tonumber(req.level) or math.huge)
+				and (tonumber(cur.medals and cur.medals[hero.k]) or 0) < req.medal then
+				local ok, cost = pcall(Modules.Defs.MedalCraftCost, hero.k)
+				if ok and tonumber(cost) and (tonumber(cur.ore) or 0) >= cost then
+					invokeRemote("Evolve", hero.k, "craftmedal")
+					task.wait(0.5)
+					cur = getData() or cur
+				end
 			end
-			left = tonumber(res.left) or 0
-			log("grade", uid, "+" .. tostring(res.stars))
-			task.wait(0.4)
-		end
-	end
-
-	local curData = getData() or data
-	for uid in pairs(curData.owned or {}) do
-		if not (curData.evo and curData.evo[uid]) then
-			local ok, canAwaken = pcall(Modules.Defs.CanAwaken, curData, uid)
-			if ok and canAwaken then
-				local res = invokeRemote("Evolve", uid)
-				log("awaken", uid, res and res.ok, res and res.msg)
+			local ok, can = pcall(Modules.Defs.CanAwaken, cur, hero.k)
+			if ok and can then
+				local res = invokeRemote("Evolve", hero.k)
+				log("awaken", hero.name, res and res.ok, res and res.msg)
 				task.wait(0.5)
+				cur = getData() or cur
 			end
 		end
 	end
-
-	curData = getData() or curData
-	if not (curData.scrolls and curData.team) then
+	-- Prefer target heroes for scrolls, first those below their awakening level.
+	local scrollOrder = {}
+	for _, sc in ipairs(Modules.Balance.Scrolls or {}) do table.insert(scrollOrder, 1, sc.id) end
+	for _, scrollId in ipairs(scrollOrder) do
+		for _ = 1, 12 do
+			if not apl.alive then return end
+			local have = tonumber(cur.scrolls and cur.scrolls[scrollId]) or 0
+			if have <= 0 then break end
+			local target, bestPriority
+			local pool = orderedTargets(cur)
+			local used = {}
+			for _, h in ipairs(pool) do used[h.k] = true end
+			for _, uid in ipairs(cur.team or {}) do
+				if not used[uid] then table.insert(pool, heroInfo(cur, uid)) end
+			end
+			for _, h in ipairs(pool) do
+				local ok, lv, cap = pcall(Modules.Defs.LevelOf, cur, h.k)
+				lv, cap = tonumber(lv), tonumber(cap)
+				if ok and lv and cap and lv < cap then
+					local priority = (h.target and 100000 or 0) + (h.target and not h.evolved and 10000 or 0) - lv
+					if not target or priority > bestPriority then target, bestPriority = h.k, priority end
+				end
+			end
+			if not target then break end
+			local res = invokeRemote("Level", "scroll", target, scrollId, math.min(10, have))
+			if not (res and res.ok) then break end
+			task.wait(0.4)
+			cur = getData() or cur
+			local after = tonumber(cur.scrolls and cur.scrolls[scrollId]) or 0
+			if after >= have then break end
+		end
+	end
+	-- Recheck awakening after scrolls, before stars or paid summons.
+	for _, h in ipairs(orderedTargets(cur)) do
+		if not apl.alive then return end
+		local ok, can = pcall(Modules.Defs.CanAwaken, cur, h.k)
+		if not h.evolved and ok and can then
+			invokeRemote("Evolve", h.k)
+			task.wait(0.5)
+			cur = getData() or cur
+		end
+	end
+	for _, h in ipairs(orderedTargets(cur)) do
+		for _ = 1, 10 do
+			if not apl.alive or (tonumber(cur.dupes and cur.dupes[h.k]) or 0) <= 0 then break end
+			local before = tonumber(cur.dupes[h.k]) or 0
+			local res = invokeRemote("Level", "dupe", h.k)
+			if not (res and res.ok) then break end
+			task.wait(0.4)
+			cur = getData() or cur
+			if (tonumber(cur.dupes and cur.dupes[h.k]) or 0) >= before then break end
+		end
+	end
+end
+local function selectMetaTeam(data, forRaid)
+	local found, chosen, used = targetRoster(data), {}, {}
+	local offset = forRaid and 4 or 0
+	for i = 1, 4 do
+		local h = found[offset + i]
+		if h then chosen[i], used[h.k] = h.k, true end
+	end
+	if forRaid then return chosen end
+	-- While building, fill gaps with the relevant raid-target role or strongest matching hero.
+	local roster = {}
+	for uid in pairs(data.owned or {}) do table.insert(roster, heroInfo(data, uid)) end
+	for i = 1, 4 do
+		if not chosen[i] then
+			local best, score
+			for _, h in ipairs(roster) do
+				if not used[h.k] then
+					local match = h.role == TARGETS[i].role or (TARGETS[i].role == "support" and h.role == "healer")
+					local p = (match and 100000000 or 0) + (h.target and 1000000 or 0) + math.min(h.p, 999999)
+					if not best or p > score or (p == score and tostring(h.k) < tostring(best.k)) then best, score = h, p end
+				end
+			end
+			if best then chosen[i], used[best.k] = best.k, true end
+		end
+	end
+	local compact = {}
+	for i = 1, 4 do if chosen[i] then table.insert(compact, chosen[i]) end end
+	return compact
+end
+local function sameTeam(a,b)
+	if #a ~= #b then return false end
+	for i, uid in ipairs(a) do if b[i] ~= uid then return false end end
+	return true
+end
+local function applyBestTeam(data, forRaid)
+	local desired = selectMetaTeam(data, forRaid == true)
+	if #desired == 0 or (forRaid and #desired ~= 4) then return false end
+	if not sameTeam(data.team or {}, desired) then
+		fireRemote("SetTeam", desired)
+		log(forRaid and "Raid team selected" or "Progression team selected")
+	end
+	return true
+end
+local function crestDef(id)
+	return id and Modules.Crests and Modules.Crests.Defs and Modules.Crests.Defs[id]
+end
+local function crestScore(role, id)
+	local d = crestDef(id)
+	if not d then return 0, false end
+	local st, r = d.stats or {}, tonumber(d.r) or 0
+	local atk, hp = tonumber(st.atk) or 0, tonumber(st.hp) or 0
+	local sp, en = tonumber(st.sp) or 0, tonumber(st.en) or 0
+	if role == "support" or role == "healer" then
+		return (sp + en) * 100 + r, sp > 0 and en > 0
+	elseif role == "tank" then
+		return hp * 100 + r, r >= 3 and hp > 0
+	end
+	return atk * 100 + r, r >= 3 and atk > 0
+end
+local function crestNeedsUpgrade(hero, id)
+	local _, suitable = crestScore(hero.role, id)
+	local def = crestDef(id)
+	local rarity = def and tonumber(def.r) or 0
+	return not suitable or (raidProgress.loss ~= nil and hero.target >= 5 and rarity < 4)
+end
+local function chooseCrest(hero, old, new)
+	local oldScore, oldGood = crestScore(hero.role, old)
+	local newScore, newGood = crestScore(hero.role, new)
+	if not oldGood then return newGood or newScore > oldScore end
+	if not newGood then return false end
+	local od, nd = crestDef(old), crestDef(new)
+	local oldR, newR = tonumber(od.r) or 0, tonumber(nd.r) or 0
+	if raidProgress.loss and hero.target >= 5 and oldR < 4 then return newR >= 4 end
+	return false
+end
+local function autoCrests(data)
+	if not Modules.Crests or not isEnabled("Traits") then return end
+	-- Resolve a pending roll only for a target; never overwrite a suitable old crest.
+	local pending = data.crestPending
+	if type(pending) == "table" then
+		local idx = targetIndex(data, pending.k)
+		if idx then
+			local old = data.crests and data.crests[pending.k]
+			local replace = chooseCrest({ role = TARGETS[idx].role, target = idx }, old, pending.c)
+			invokeRemote("Crest", replace and "replace" or "keep", nil)
+		end
 		return
 	end
-
-	local scrollOrder = {}
-	for _, sc in ipairs(Modules.Balance.Scrolls or {}) do
-		table.insert(scrollOrder, 1, sc.id)
-	end
-
-	for _, scrollId in ipairs(scrollOrder) do
-		local uses = 0
-		while apl.alive and (tonumber(curData.scrolls[scrollId]) or 0) > 0 and uses < 12 do
-			uses = uses + 1
-			local target, minPow = nil, math.huge
-			for _, uid in ipairs(curData.team) do
-				local pow = heroPower(curData, uid)
-				if pow < minPow then
-					minPow = pow
-					target = uid
-				end
+	if (tonumber(data.crestTokens) or 0) < (tonumber(Modules.Crests.RollCost) or 1) then return end
+	for _, hero in ipairs(orderedTargets(data)) do
+		local old = data.crests and data.crests[hero.k]
+		if crestNeedsUpgrade(hero, old) then
+			local res = invokeRemote("Crest", "roll", hero.k)
+			if not (res and res.ok and type(res.res) == "table") then return end
+			local rolled = res.res
+			if rolled.pending and rolled.old and rolled.key == hero.k then
+				local replace = chooseCrest(hero, rolled.old, rolled.crest)
+				invokeRemote("Crest", replace and "replace" or "keep", nil)
 			end
-			if not target then
-				break
-			end
-			local have = tonumber(curData.scrolls[scrollId]) or 1
-			local res = invokeRemote("Level", "scroll", target, scrollId, math.min(10, have))
-			if not (res and res.ok) then
-				break
-			end
-			log("scroll", scrollId, "->", target, "lv", res.lv)
-			task.wait(0.4)
-			curData = getData() or curData
+			-- One roll per cycle, re-read live state before another.
+			return
 		end
 	end
 end
-
--- Meta priorities normalized from the late-December 2026 team/tier references.
--- A tier is a recommendation, not a guarantee of the strongest actual team.
-local META_RANK = {
-	["Masked Sovereign"] = 4, ["Soul King"] = 4, ["Contract Queen"] = 4,
-	["Stitched Scythemaster"] = 4, ["Number One Hero"] = 4, ["Final Moon Fang"] = 4,
-	["Crimson Lioness"] = 4, ["Thousand Blades Knight"] = 4, ["Guardian Overseer"] = 4,
-	["Sawtooth Warhound"] = 4, ["Absolute Despair"] = 4,
-	["Chief of the Science Village"] = 3, ["Chief of the Kingdom of Science"] = 3,
-	["Krampus, Winter Puppeteer"] = 3, ["Pale Storm Lancer"] = 3,
-	["Dragonfire Demon"] = 3, ["Wrath Shield Guardian"] = 3, ["Wrath Shield Hero"] = 3,
-	["Requiem Gangstar"] = 3, ["Lord of Curses"] = 3,
-	["Golden Gangstar"] = 2, ["Silver Princess"] = 2, ["Stone World Scientist"] = 2,
-	["Phantom Knight"] = 3, ["Pure-White Devil"] = 3, ["Sawtooth Hound"] = 3,
-	["Krampus"] = 2, ["Shield Guardian"] = 2, ["Shield Hero"] = 2,
-	["Dragonfire Brawler"] = 2, ["Cursed King"] = 2, ["Devil's Footprints"] = 3,
-	["Tempest Slime"] = 3, ["Pale Lancer"] = 2,
-}
-
-local function metaHero(data, uid)
-	local base = Modules.Defs.Chars and Modules.Defs.Chars[uid]
-	local evolved = data.evo and data.evo[uid] == true
-	local ok, form = pcall(Modules.Defs.Form, uid, evolved)
-	local okBase, baseForm = pcall(Modules.Defs.Form, uid, false)
-	local displayName = ok and type(form) == "table" and form.name or nil
-	local baseName = okBase and type(baseForm) == "table" and baseForm.name or nil
-	baseName = baseName or (base and base.name) or tostring(uid)
-	displayName = displayName or baseName
-	local roleOk, role = pcall(Modules.Defs.Role, uid)
-	role = roleOk and role or (base and (base.role or base.class))
-	if role == "balanced" or role == "fighter" or role == "ranged" then role = "dps" end
-	local p = heroPower(data, uid)
-	return {k = uid, p = math.max(0, p), name = displayName, base = baseName,
-		role = role, evolved = evolved, rank = META_RANK[displayName] or META_RANK[baseName] or 1}
-end
-
-local function getMetaRoster(data)
-	local roster = {}
-	local maxima = {}
-	local topPower = 1
-	for uid in pairs(data.owned or {}) do
-		local hero = metaHero(data, uid)
-		table.insert(roster, hero)
-		local role = hero.role or "other"
-		maxima[role] = math.max(maxima[role] or 1, hero.p)
-		topPower = math.max(topPower, hero.p)
-	end
-	for _, hero in ipairs(roster) do
-		hero.score = 0.55 * hero.p / (maxima[hero.role or "other"] or topPower)
-			+ 0.45 * hero.rank / 4
-		hero.fallback = 0.65 * hero.p / topPower + 0.35 * hero.rank / 4
-	end
-	return roster
-end
-
-local function selectMetaTeam(roster, size)
-	local desired = {}
-	if size == 1 then desired = {"dps"}
-	elseif size == 2 then desired = {"dps", "support"}
-	else
-		desired[1] = "tank"
-		for i = 2, size - 1 do desired[i] = "dps" end
-		desired[size] = "support"
-	end
-	local chosen, used = {}, {}
-	local function matches(hero, role)
-		return hero.role == role or (role == "support" and hero.role == "healer")
-	end
-	local function pick(slot, role)
-		local best, bestScore
-		for _, hero in ipairs(roster) do
-			if not used[hero.k] and (not role or matches(hero, role)) then
-				local score = role and hero.score or hero.fallback
-				if role == "support" and hero.role == "support" then score = score + 0.08 end
-				if not best or score > bestScore or (score == bestScore and tostring(hero.k) < tostring(best.k)) then
-					best, bestScore = hero, score
-				end
-			end
-		end
-		if best then
-			chosen[slot], used[best.k] = best.k, true
-		end
-	end
-	-- Reserve a support and tank before filling damage and missing roles.
-	for slot = 1, size do pick(slot, desired[slot]) end
-	for slot = 1, size do if not chosen[slot] then pick(slot, nil) end end
-	local result = {}
-	for i = 1, size do if chosen[i] then table.insert(result, chosen[i]) end end
-	return result
-end
-
-local function nextMetaGoal(roster)
-	local support, tank, damage = nil, nil, {}
-	local names = {}
-	for _, h in ipairs(roster) do
-		names[h.base], names[h.name] = h, h
-		if h.role == "support" and (not support or h.rank > support.rank) then support = h end
-		if h.role == "tank" and (not tank or h.rank > tank.rank) then tank = h end
-		if h.role == "dps" and h.rank >= 2 then table.insert(damage, h) end
-	end
-	local scientist = names["Stone World Scientist"]
-	if not support or support.rank < 2 then
-		return "EARLY  /  SUPPORT", "Obtain Stone World Scientist / support slot"
-	end
-	if not tank or tank.rank < 2 then
-		return "EARLY  /  TANK", "Obtain Shield Guardian or a stronger tank"
-	end
-	if #damage < 1 then
-		return "EARLY  /  DPS", "Obtain Cursed King or a stronger DPS"
-	end
-	if #damage < 2 then
-		return "EARLY  /  DPS", "Build a second DPS / Dragonfire Brawler / Devil's Footprints"
-	end
-	if scientist and not scientist.evolved and support.rank < 4 then
-		return "MID  /  AWAKEN", "Level and awaken Stone World Scientist"
-	end
-	if tank and tank.rank < 4 then
-		return "MID  /  TANK", "Develop Guardian Overseer or Thousand Blades Knight"
-	end
-	if not names["Masked Sovereign"] and not names["Soul King"] then
-		return "LATE  /  DPS", "Target Masked Sovereign or Soul King when available"
-	end
-	if not names["Contract Queen"] then
-		return "LATE  /  SUPPORT", "Future target: Contract Queen / trade disabled"
-	end
-	if not names["Masked Sovereign"] or not names["Soul King"] then
-		return "LATE  /  DPS", "Complete the second premium DPS slot"
-	end
-	return "ENDGAME  /  TEAM", "Improve levels, stars, gear and battle performance"
-end
-
 local function refreshMetaPanel(data)
-	local roster = getMetaRoster(data)
-	local phase, goal = nextMetaGoal(roster)
+	local found = targetRoster(data)
+	local goal, phase
+	for i = 1, 8 do
+		local hero = found[i]
+		if hero and not hero.evolved then
+			local ok, can, why = pcall(Modules.Defs.CanAwaken, data, hero.k)
+			phase = "AWAKEN"
+			goal = TARGETS[i].name .. (ok and can and ": ready" or (": " .. tostring(why or "check requirements")))
+			break
+		end
+	end
+	if not goal then
+		for i = 1, 8 do
+			if not found[i] then phase, goal = "COLLECT", "Summon " .. TARGETS[i].name break end
+		end
+	end
+	if not goal then
+		phase, goal = "COMPLETE", "All 8 found: summon for stars / improve builds"
+	end
+	if raidProgress.loss then
+		local remaining = math.max(0, 3600 - (os.clock() - raidProgress.loss.checkedAt))
+		phase = "RAID " .. tostring(raidProgress.nextDiff) .. " / FARM"
+		goal = "Upgrade stars / traits / gear; recheck in " .. math.ceil(remaining / 60) .. " min"
+	elseif raidProgress.active then
+		phase, goal = "RAID", "Fighting difficulty " .. tostring(raidProgress.nextDiff)
+	elseif readyRaid(found) and not raidProgress.complete and phase == "COMPLETE" then
+		phase, goal = "RAID", "Prepare difficulty " .. tostring(raidProgress.nextDiff)
+	end
 	goalTitle.Text = "NEXT GOAL  |  " .. phase
 	goalText.Text = goal
-	local byId = {}
-	for _, hero in ipairs(roster) do byId[hero.k] = hero end
-	local names = {}
-	for _, uid in ipairs(data.team or {}) do
-		table.insert(names, byId[uid] and byId[uid].name or tostring(uid))
-	end
-	teamText.Text = "TEAM  /  " .. (#names > 0 and table.concat(names, "  /  ") or "Not equipped")
-	metricsText.Text = "Gem " .. tostring(data.gems or 0) .. "  |  Power " .. tostring(math.floor(teamPower(data)))
-end
-
-local function applyBestTeam(data)
-	local roster = getMetaRoster(data)
-	local teamSize = math.max(1, math.floor(tonumber(Modules.Defs.TeamSize) or 4))
-	local bestTeam = selectMetaTeam(roster, teamSize)
-	if #bestTeam == 0 then return end
-	local current = data.team or {}
-	local same = #bestTeam == #current
-	if same then
-		for i, uid in ipairs(bestTeam) do
-			if current[i] ~= uid then same = false break end
-		end
-	end
-	if not same then
-		fireRemote("SetTeam", bestTeam)
-		log("Meta team selected")
-	end
+	local names, count = {}, 0
+	for _, uid in ipairs(data.team or {}) do table.insert(names, heroInfo(data, uid).name) end
+	for _ in pairs(found) do count = count + 1 end
+	teamText.Text = "POOL " .. count .. "/8  |  " .. table.concat(names, " / ")
+	metricsText.Text = "Gem " .. tostring(data.gems or 0) .. " | Reserve " .. tostring(awakenReserve(data))
 end
 
 local RARITY_RANK = {
@@ -989,7 +1077,26 @@ local function evalHeroWithGear(data, heroUid, equipSlots)
 		equipCopy[k] = v
 	end
 	equipCopy[heroUid] = equipSlots
-	return heroPower(setmetatable({ equip = equipCopy }, { __index = data }), heroUid)
+	local candidate = setmetatable({ equip = equipCopy }, { __index = data })
+	local ok, stats = pcall(Modules.Meta.FighterStats, candidate, heroUid)
+	if not ok or type(stats) ~= "table" then return 0 end
+	local role = heroInfo(data, heroUid).role
+	local hp, atk = tonumber(stats.hp) or 0, tonumber(stats.atk) or 0
+	local dr, dodge = tonumber(stats.dr) or 0, tonumber(stats.dodge) or 0
+	local gain, sp = tonumber(stats.gain) or 1, tonumber(stats.sp) or 1
+	local interval = math.max(0.1, tonumber(stats.interval) or 1)
+	local crit, mult = tonumber(stats.crit) or 0, tonumber(stats.critMult) or 1
+	if role == "tank" then
+		local value = hp / math.max(0.1, (1-dr)*(1-dodge))
+		for _, gid in ipairs(equipSlots) do
+			local g = data.gear and data.gear[gid]
+			if g and (g.t == "eq_rd_ribs" or g.t == "eq_bl_helm") then value = value * 1.12 end
+		end
+		return value
+	elseif role == "support" or role == "healer" then
+		return 1000 * gain * sp * (1 + (tonumber(stats.heal) or 0)) / interval + hp * 0.05
+	end
+	return atk * (1 + crit * math.max(0, mult-1)) * sp / interval
 end
 
 local function autoGear(data)
@@ -1008,7 +1115,12 @@ local function autoGear(data)
 		end
 	end
 
-	for _, heroUid in ipairs(curData.team) do
+	local gearTargets, gearSeen = {}, {}
+	for _, uid in ipairs(curData.team) do table.insert(gearTargets, uid); gearSeen[uid] = true end
+	for _, h in ipairs(orderedTargets(curData)) do
+		if not gearSeen[h.k] then table.insert(gearTargets, h.k); gearSeen[h.k] = true end
+	end
+	for _, heroUid in ipairs(gearTargets) do
 		curData = getData() or curData
 		local heroSlots = {}
 		local curEquip = (curData.equip and curData.equip[heroUid]) or {}
@@ -1060,7 +1172,7 @@ local function autoGear(data)
 			if g and (g.l or 0) < maxLevel and upgrades < 4 then
 				local okCost, cost = pcall(Modules.Meta.UpgradeCost, g)
 				if okCost then
-					local availGems = (curData.gems or 0) - (config.GemReserve or 0)
+					local availGems = (curData.gems or 0) - awakenReserve(curData)
 					if availGems >= (tonumber(cost) or math.huge) then
 						local res = invokeRemote("Gear", "upgrade", gid)
 						if res and res.ok then
@@ -1250,61 +1362,107 @@ local function tryBossRush(data)
 	return false
 end
 
+local function raidSnapshot(data, team)
+	local snap = {}
+	for _, uid in ipairs(team) do
+		local hero = heroInfo(data, uid)
+		local gear, slots = {}, (data.equip and data.equip[uid]) or {}
+		for slot, gid in ipairs(slots) do
+			local item = data.gear and data.gear[gid]
+			gear[slot] = { id = gid, level = item and item.l or 0, kind = item and item.t or "" }
+		end
+		local crest = data.crests and data.crests[uid]
+		local rank, suitable = crestScore(hero.role, crest)
+		snap[uid] = { name = hero.name, level = levelOf(data, uid),
+			stars = tonumber(data.owned and data.owned[uid]) or 0,
+			trait = crest, traitScore = rank, traitSuitable = suitable,
+			traitRarity = crestDef(crest) and tonumber(crestDef(crest).r) or 0, evolved = hero.evolved,
+			gear = gear, gearScore = evalHeroWithGear(data, uid, slots), power = hero.p }
+	end
+	return snap
+end
+local function improvedTeam(old, current)
+	local improved = false
+	for uid, h in pairs(current) do
+		local before = old[uid]
+		if not before then return false end
+		-- Do not retry merely because gear changed to a worse set.
+		if h.level > before.level or h.stars > before.stars or (h.evolved and not before.evolved)
+			or (h.traitSuitable and not before.traitSuitable)
+			or (h.traitSuitable and (h.traitScore > before.traitScore or h.traitRarity > before.traitRarity))
+			or h.gearScore > before.gearScore * 1.01 or h.power > before.power * 1.01 then
+			improved = true
+		end
+	end
+	return improved
+end
 local function tryRaid(data)
-	if isInLossBackoff("raid") then
-		return false
+	if raidProgress.complete or raidProgress.active then return false end
+	local found = targetRoster(data)
+	if not readyRaid(found) then return false end
+	local diff = raidProgress.nextDiff
+	if not (Modules.Raid.Diffs and Modules.Raid.Diffs[diff]) then raidProgress.complete = true; return false end
+	local lineup = selectMetaTeam(data, true)
+	local loss = raidProgress.loss
+	if loss then
+		if os.clock() - loss.checkedAt < 3600 then return false end
+		loss.checkedAt = os.clock()
+		if not improvedTeam(loss.snapshot, raidSnapshot(data, lineup)) then return false end
 	end
-	local power = teamPower(data)
-	local bestDiff = nil
-	for i, diff in ipairs(Modules.Raid.Diffs or {}) do
-		local rec = tonumber(diff.rec) or math.huge
-		if power >= rec * TIMINGS.PowerMargin then
-			bestDiff = i
-		end
-	end
-	if not bestDiff then
-		return false
-	end
-	local createRes = invokeRemote("Raid", "create", bestDiff, Modules.Raid.BossKey)
-	if createRes and createRes.ok then
+	if not cooldownReady("raidStart", 60) then return false end
+	-- Equip and verify exact four target heroes and positions before creating a raid.
+	if not sameTeam(data.team or {}, lineup) then
+		if not applyBestTeam(data, true) then return false end
 		task.wait(1)
-		local startRes = invokeRemote("Raid", "start")
-		if startRes and startRes.ok then
-			log("raid started:", Modules.Raid.BossKey, "difficulty", bestDiff)
-			setMode("raid", 20)
-			return true
-		end
-		invokeRemote("Raid", "leave")
-		lossTimes.raid = os.clock()
-		return false
+		data = getData()
+		if not data or not sameTeam(data.team or {}, lineup) then return false end
 	end
-	lossTimes.raid = os.clock()
-	log("raid create refused:", createRes and createRes.msg)
+	local boss = Modules.Raid.BossKey
+	if not boss then return false end
+	local createRes = invokeRemote("Raid", "create", diff, boss)
+	if not (createRes and createRes.ok) then return false end
+	task.wait(1)
+	if not apl.alive then invokeRemote("Raid", "leave"); return false end
+	-- Capture the exact team before starting; event handler stores it on loss.
+	local attempt = { diff = diff, boss = boss, snapshot = raidSnapshot(data, lineup), started = os.clock() }
+	raidProgress.active = attempt
+	local startRes = invokeRemote("Raid", "start")
+	if startRes and startRes.ok then
+		raidProgress.loss = nil
+		setMode("raid", 20)
+		log("raid started:", boss, "difficulty", diff)
+		return true
+	end
+	raidProgress.active = nil
+	invokeRemote("Raid", "leave")
 	return false
 end
-
 local function runModes(data)
-	if not isIdle() then
-		return
+	-- Never change team mid-raid. Treat missing end event as an unknown loss after timeout.
+	if raidProgress.active and os.clock() - raidProgress.active.started > MODE_TIMEOUTS.raid then
+		local attempt = raidProgress.active
+		raidProgress.loss = { diff = attempt.diff, snapshot = attempt.snapshot, checkedAt = os.clock() }
+		raidProgress.active = nil
+		raidProgress.needsLeave = true
 	end
-	local curData = data
-	if isEnabled("Best Team") then
-		pcall(applyBestTeam, curData)
+	if not isIdle() then return end
+	if raidProgress.needsLeave then
+		invokeRemote("Raid", "leave")
+		raidProgress.needsLeave = false
 		task.wait(1)
-		curData = getData() or curData
+		data = getData() or data
 	end
-	if isEnabled("World Boss") and tryWorldBoss() then
-		return
+	if isEnabled("Raid") and tryRaid(data) then return end
+	-- During loss recovery, return to normal progression/farming, not other raids.
+	if isEnabled("Best Team") then
+		applyBestTeam(getData() or data, false)
+		task.wait(1)
 	end
-	if isEnabled("Story") and tryStory(curData) then
-		return
-	end
-	if isEnabled("Boss Rush") and tryBossRush(curData) then
-		return
-	end
-	if isEnabled("Raid") and tryRaid(curData) then
-		return
-	end
+	local cur = getData() or data
+	if isEnabled("Story") and tryStory(cur) then return end
+	if raidProgress.loss then return end
+	if isEnabled("World Boss") and tryWorldBoss() then return end
+	if isEnabled("Boss Rush") and tryBossRush(cur) then return end
 end
 
 -- Executor-only anti-idle, identity elevation and teleport persistence removed.
@@ -1322,22 +1480,25 @@ while apl.alive do
 		if isEnabled("Claim Rewards") and cooldownReady("claim", 120) then
 			runChecked("claimRewards", claimRewards, getData() or data)
 		end
-		if isEnabled("Summon") and cooldownReady("summon", 20) then
-			runChecked("autoSummon", autoSummon, getData() or data)
-		end
-		if isEnabled("Upgrade Heroes") and cooldownReady("heroes", 30) then
+		if not raidProgress.active and isEnabled("Upgrade Heroes") and cooldownReady("heroes", 30) then
 			runChecked("upgradeHeroes", upgradeHeroes, getData() or data)
 		end
-		if isEnabled("Pets") and cooldownReady("pets", 60) then
+		if not raidProgress.active and isEnabled("Summon") and cooldownReady("summon", 20) then
+			runChecked("autoSummon", autoSummon, getData() or data)
+		end
+		if not raidProgress.active and isEnabled("Traits") and cooldownReady("crests", 10) then
+			runChecked("autoCrests", autoCrests, getData() or data)
+		end
+		if not raidProgress.active and isEnabled("Pets") and cooldownReady("pets", 60) then
 			runChecked("autoPets", autoPets, getData() or data)
 		end
-		if isEnabled("Gear") and cooldownReady("gear", 120) then
+		if not raidProgress.active and isEnabled("Gear") and cooldownReady("gear", 120) then
 			runChecked("autoGear", autoGear, getData() or data)
 		end
 		if isEnabled("Guild") and cooldownReady("guild", 300) then
 			runChecked("autoGuild", autoGuild, getData() or data)
 		end
-		if isEnabled("Best Team") and isIdle() and cooldownReady("team", TIMINGS.TeamEvery) then
+		if isEnabled("Best Team") and isIdle() and not raidProgress.needsLeave and cooldownReady("team", TIMINGS.TeamEvery) then
 			runChecked("applyBestTeam", applyBestTeam, getData() or data)
 		end
 		if cooldownReady("modes", TIMINGS.ModeEvery) then
