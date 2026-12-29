@@ -1105,111 +1105,174 @@ local function evalHeroWithGear(data, heroUid, equipSlots)
 	return atk * (1 + crit * math.max(0, mult-1)) * sp / interval
 end
 
-local function autoGear(data)
-	if not (data.gear and data.team) then
-		return
+-- Equipment is shared between the currently selected four fighters.
+-- Only mutate gear while the normal Infinite mode is confirmed; never during
+-- Story, Raid, Boss Rush, or another tracked encounter.
+local gearState = { lastTeam = nil }
+local function canManageGear()
+	return apl.alive and isIdle() and modeState.cur == "infinite"
+		and not storyNeedsLeave and not raidProgress.needsLeave
+end
+local function gearSlotsCount()
+	return math.max(1, math.floor(tonumber(Modules.Meta.GearSlots) or 2))
+end
+local function activeGearData(expected)
+	if not canManageGear() then return nil end
+	local data = getData()
+	if type(data) ~= "table" or type(data.team) ~= "table"
+		or type(data.gear) ~= "table" or type(data.equip) ~= "table"
+		or not sameTeam(data.team, expected) then return nil end
+	return data
+end
+local function waitForGearSlot(expected, uid, slot, desired)
+	for _ = 1, 12 do
+		local live = activeGearData(expected)
+		if not live then return nil end
+		local slots = live.equip[uid]
+		if ((type(slots) == "table" and slots[slot]) or "") == desired then return live end
+		task.wait(0.2)
 	end
-
-	local curData = data
-	local gearSlots = math.max(1, math.floor(tonumber(Modules.Meta.GearSlots) or 2))
-	local equippedBy = {}
-	for uid, slots in pairs(curData.equip or {}) do
-		for _, gid in ipairs(slots) do
-			if gid ~= "" then
-				equippedBy[gid] = uid
+	return nil
+end
+local function mapGearOwners(data)
+	local owners = {}
+	for uid, slots in pairs(data.equip or {}) do
+		if type(slots) == "table" then
+			for _, gid in pairs(slots) do
+				if type(gid) == "string" and gid ~= "" then owners[gid] = uid end
 			end
 		end
 	end
-
-	local gearTargets, gearSeen = {}, {}
-	for _, uid in ipairs(curData.team) do table.insert(gearTargets, uid); gearSeen[uid] = true end
-	for _, h in ipairs(orderedTargets(curData)) do
-		if not gearSeen[h.k] then table.insert(gearTargets, h.k); gearSeen[h.k] = true end
-	end
-	for _, heroUid in ipairs(gearTargets) do
-		curData = getData() or curData
-		local heroSlots = {}
-		local curEquip = (curData.equip and curData.equip[heroUid]) or {}
-		for slot = 1, gearSlots do
-			heroSlots[slot] = curEquip[slot] or ""
+	return owners
+end
+local function hasBenchGear(data, active)
+	for uid, slots in pairs(data.equip or {}) do
+		if not active[uid] and type(slots) == "table" then
+			for _, gid in pairs(slots) do
+				if type(gid) == "string" and gid ~= "" then return true end
+			end
 		end
+	end
+	return false
+end
+local function syncGearForTeam(data)
+	gearState.lastTeam = nil
+	if not canManageGear() or type(data.team) ~= "table" or #data.team == 0 then return nil end
+	local expected = table.clone(data.team)
+	local curData = activeGearData(expected)
+	if not curData then return nil end
+	local active, gearSlots = {}, gearSlotsCount()
+	for _, uid in ipairs(expected) do active[uid] = true end
 
-		for slot = 1, gearSlots do
-			local bestGid = heroSlots[slot]
-			local bestPow = evalHeroWithGear(curData, heroUid, heroSlots)
-			local usedTypes = {}
-			for other = 1, gearSlots do
-				if other ~= slot and heroSlots[other] ~= "" and curData.gear[heroSlots[other]] then
-					usedTypes[curData.gear[heroSlots[other]].t] = true
+	-- Take off every item worn by fighters that are not in the active lineup.
+	-- Snapshot the list first, and check each slot against live data before changing it.
+	local toRemove = {}
+	for uid, slots in pairs(curData.equip) do
+		if not active[uid] and type(slots) == "table" then
+			for slot = 1, gearSlots do
+				local gid = slots[slot]
+				if type(gid) == "string" and gid ~= "" then
+					table.insert(toRemove, { uid = uid, slot = slot, gid = gid })
 				end
 			end
+		end
+	end
+	for _, entry in ipairs(toRemove) do
+		curData = activeGearData(expected)
+		if not curData then return nil end
+		local worn = curData.equip[entry.uid]
+		if worn and worn[entry.slot] and worn[entry.slot] ~= "" then
+			local res = invokeRemote("Gear", "unequip", entry.uid, entry.slot)
+			if not (res and res.ok) then return nil end
+			curData = waitForGearSlot(expected, entry.uid, entry.slot, "")
+			if not curData then return nil end
+			log("gear released", entry.uid, entry.slot)
+		end
+	end
+
+	-- Equip only active fighters, using the existing role-based scoring.
+	-- Read current ownership after every server-confirmed mutation to avoid double-equipping.
+	for _, uid in ipairs(expected) do
+		for slot = 1, gearSlots do
+			curData = activeGearData(expected)
+			if not curData then return nil end
+			local slots = curData.equip[uid] or {}
+			local heroSlots = {}
+			for i = 1, gearSlots do heroSlots[i] = slots[i] or "" end
+			local bestGid, bestScore = heroSlots[slot], evalHeroWithGear(curData, uid, heroSlots)
+			local owners, usedTypes = mapGearOwners(curData), {}
+			for other = 1, gearSlots do
+				local g = curData.gear[heroSlots[other]]
+				if other ~= slot and g and g.t then usedTypes[g.t] = true end
+			end
 			for gid, g in pairs(curData.gear) do
-				if not equippedBy[gid] and not usedTypes[g.t] then
-					local cand = table.clone(heroSlots)
-					cand[slot] = gid
-					local candPow = evalHeroWithGear(curData, heroUid, cand)
-					if candPow > bestPow + 0.5 then
-						bestPow = candPow
-						bestGid = gid
+				if type(g) == "table" and type(gid) == "string" and not owners[gid]
+					and g.t and not usedTypes[g.t] then
+					local candidate = table.clone(heroSlots)
+					candidate[slot] = gid
+					local score = evalHeroWithGear(curData, uid, candidate)
+					if score > bestScore + 0.5 then
+						bestGid, bestScore = gid, score
 					end
 				end
 			end
 			if bestGid ~= heroSlots[slot] then
-				local res = invokeRemote("Gear", "equip", heroUid, slot, bestGid)
-				if res and res.ok then
-					log("gear", bestGid, "->", heroUid, "slot", slot)
-					if heroSlots[slot] ~= "" then
-						equippedBy[heroSlots[slot]] = nil
-					end
-					equippedBy[bestGid] = heroUid
-					heroSlots[slot] = bestGid
-				end
-				task.wait(0.4)
+				-- Revalidate before calling the server, especially after a long inventory scan.
+				curData = activeGearData(expected)
+				if not curData then return nil end
+				if mapGearOwners(curData)[bestGid] then return nil end
+				local res = invokeRemote("Gear", "equip", uid, slot, bestGid)
+				if not (res and res.ok) then return nil end
+				curData = waitForGearSlot(expected, uid, slot, bestGid)
+				if not curData then return nil end
+				log("gear", bestGid, "->", uid, "slot", slot)
 			end
 		end
 	end
-
+	curData = activeGearData(expected)
+	if not curData or hasBenchGear(curData, active) then return nil end
+	gearState.lastTeam = expected
+	return curData
+end
+local function ensureTeamGear(data)
+	if not isEnabled("Gear") then return data end
+	if type(data.team) ~= "table" then return nil end
+	local active = {}
+	for _, uid in ipairs(data.team) do active[uid] = true end
+	if gearState.lastTeam and sameTeam(gearState.lastTeam, data.team) and not hasBenchGear(data, active) then
+		return data
+	end
+	return syncGearForTeam(data)
+end
+local function autoGear(data)
+	local curData = syncGearForTeam(data)
+	if not curData then return false end
 	if isEnabled("Upgrade Gear") then
-		curData = getData() or curData
+		local expected = table.clone(curData.team)
+		local active = {}
+		for _, uid in ipairs(expected) do active[uid] = true end
 		local maxLevel = Modules.Meta.GearMaxLevel or 5
 		local upgrades = 0
-		for gid in pairs(equippedBy) do
+		for gid, uid in pairs(mapGearOwners(curData)) do
+			curData = activeGearData(expected)
+			if not curData then return false end
 			local g = curData.gear[gid]
-			if g and (g.l or 0) < maxLevel and upgrades < 4 then
+			if active[uid] and g and (g.l or 0) < maxLevel and upgrades < 4 then
 				local okCost, cost = pcall(Modules.Meta.UpgradeCost, g)
-				if okCost then
-					local availGems = (curData.gems or 0) - awakenReserve(curData)
-					if availGems >= (tonumber(cost) or math.huge) then
-						local res = invokeRemote("Gear", "upgrade", gid)
-						if res and res.ok then
-							log("gear upgrade", gid, "+" .. tostring((g.l or 0) + 1))
-							upgrades = upgrades + 1
-						end
-						task.wait(0.4)
-						curData = getData() or curData
+				if okCost and (curData.gems or 0) - awakenReserve(curData) >= (tonumber(cost) or math.huge) then
+					local res = invokeRemote("Gear", "upgrade", gid)
+					if res and res.ok then
+						log("gear upgrade", gid, "+" .. tostring((g.l or 0) + 1))
+						upgrades = upgrades + 1
 					end
+					task.wait(0.4)
 				end
 			end
 		end
 	end
-
-	local maxRarity = RARITY_RANK[config.SalvageGear]
-	if maxRarity and maxRarity > 0 then
-		curData = getData() or curData
-		local toSalvage = {}
-		for gid, g in pairs(curData.gear) do
-			local okWorn, wearer = pcall(Modules.Meta.Wearer, curData, gid)
-			if not equippedBy[gid] and not (okWorn and wearer) then
-				if (tonumber(g.r) or 99) <= maxRarity then
-					table.insert(toSalvage, gid)
-				end
-			end
-		end
-		if #toSalvage > 0 then
-			local res = invokeRemote("Gear", "salvagemany", toSalvage)
-			log("salvaged", #toSalvage, "gear", res and res.ok)
-		end
-	end
+	-- Do not auto-salvage: released equipment must stay available to the next lineup.
+	-- Exact build keep-lists are incomplete, so retain unassigned pieces as well.
+	return true
 end
 
 local function autoPets(data)
@@ -1422,11 +1485,7 @@ local function tryRaid(data)
 	if not (Modules.Raid.Diffs and Modules.Raid.Diffs[diff]) then raidProgress.complete = true; return false end
 	local lineup = selectMetaTeam(data, true)
 	local loss = raidProgress.loss
-	if loss then
-		if os.clock() - loss.checkedAt < 3600 then return false end
-		loss.checkedAt = os.clock()
-		if not improvedTeam(loss.snapshot, raidSnapshot(data, lineup)) then return false end
-	end
+	if loss and os.clock() - loss.checkedAt < 3600 then return false end
 	if not cooldownReady("raidStart", 60) then return false end
 	-- Equip and verify exact four target heroes and positions before creating a raid.
 	if not sameTeam(data.team or {}, lineup) then
@@ -1435,6 +1494,17 @@ local function tryRaid(data)
 		data = getData()
 		if not data or not sameTeam(data.team or {}, lineup) then return false end
 	end
+	-- Bench fighters are now ungeared during normal farming. Gear the verified
+	-- raid lineup first, then compare its fully equipped snapshot with the loss.
+	if isEnabled("Gear") then
+		data = syncGearForTeam(data)
+		if not data or not sameTeam(data.team or {}, lineup) then return false end
+	end
+	local snapshot = raidSnapshot(data, lineup)
+	if loss then
+		loss.checkedAt = os.clock()
+		if not improvedTeam(loss.snapshot, snapshot) then return false end
+	end
 	local boss = Modules.Raid.BossKey
 	if not boss then return false end
 	local createRes = invokeRemote("Raid", "create", diff, boss)
@@ -1442,7 +1512,7 @@ local function tryRaid(data)
 	task.wait(1)
 	if not apl.alive then invokeRemote("Raid", "leave"); return false end
 	-- Capture the exact team before starting; event handler stores it on loss.
-	local attempt = { diff = diff, boss = boss, snapshot = raidSnapshot(data, lineup), started = os.clock() }
+	local attempt = { diff = diff, boss = boss, snapshot = snapshot, started = os.clock() }
 	raidProgress.active = attempt
 	local startRes = invokeRemote("Raid", "start")
 	if startRes and startRes.ok then
@@ -1476,8 +1546,10 @@ local function runModes(data)
 		data = getData() or data
 	end
 	if raidProgress.needsLeave then
-		invokeRemote("Raid", "leave")
+		local res = invokeRemote("Raid", "leave")
+		if not (res and res.ok) and modeState.cur ~= "infinite" then return end
 		raidProgress.needsLeave = false
+		modeState.cur = "infinite"
 		task.wait(1)
 		data = getData() or data
 	end
@@ -1488,6 +1560,10 @@ local function runModes(data)
 		task.wait(1)
 	end
 	local cur = getData() or data
+	if isEnabled("Gear") then
+		cur = ensureTeamGear(cur)
+		if not cur then return end
+	end
 	if isEnabled("Story") and tryStory(cur) then return end
 	if raidProgress.loss then return end
 	if isEnabled("World Boss") and tryWorldBoss() then return end
@@ -1521,7 +1597,7 @@ while apl.alive do
 		if not raidProgress.active and isEnabled("Pets") and cooldownReady("pets", 60) then
 			runChecked("autoPets", autoPets, getData() or data)
 		end
-		if not raidProgress.active and isEnabled("Gear") and cooldownReady("gear", 120) then
+		if isEnabled("Gear") and canManageGear() and cooldownReady("gear", 120) then
 			runChecked("autoGear", autoGear, getData() or data)
 		end
 		if isEnabled("Guild") and cooldownReady("guild", 300) then
@@ -1529,6 +1605,10 @@ while apl.alive do
 		end
 		if isEnabled("Best Team") and isIdle() and not raidProgress.needsLeave and cooldownReady("team", TIMINGS.TeamEvery) then
 			runChecked("applyBestTeam", applyBestTeam, getData() or data)
+			if isEnabled("Gear") and canManageGear() then
+				task.wait(1)
+				runChecked("ensureTeamGear", ensureTeamGear, getData() or data)
+			end
 		end
 		if cooldownReady("modes", TIMINGS.ModeEvery) then
 			runChecked("runModes", runModes, getData() or data)
