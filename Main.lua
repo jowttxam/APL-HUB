@@ -325,6 +325,7 @@ local TIMINGS = {
 	PowerMargin = 1,
 	StoryPowerMultiplier = 2,
 	LossBackoff = 600,
+	BossRushInterval = 3600,
 	AntiAfkEvery = 90,
 	StatusEvery = 60,
 }
@@ -368,6 +369,8 @@ end
 local apl = {
 	alive = running,
 	conns = {},
+	-- Preserve the timer when APL is restarted in the same game session.
+	bossRushNextAt = type(env.APL) == "table" and tonumber(env.APL.bossRushNextAt) or 0,
 }
 
 function apl.stop()
@@ -634,6 +637,8 @@ local function onBattleEvent(event, payload)
 		storyNeedsLeave = true
 		modeState.expire = os.clock() + 5
 	elseif event == "rushend" then
+		-- Count every completed run, including losses or early quits.
+		apl.bossRushNextAt = math.max(apl.bossRushNextAt, os.clock() + TIMINGS.BossRushInterval)
 		if type(payload) == "table" then
 			if payload.result ~= "win" then
 				lossTimes.rush = os.clock()
@@ -1616,6 +1621,10 @@ local function tryStory(data)
 end
 
 local function tryBossRush(data)
+	-- The server's rest timer may apply only after clearing the rush.
+	if os.clock() < apl.bossRushNextAt then
+		return false
+	end
 	if isInLossBackoff("rush") then
 		return false
 	end
@@ -1636,6 +1645,8 @@ local function tryBossRush(data)
 	end
 	local res = invokeRemote("Rush", "start", rush.id)
 	if res and res.ok then
+		-- Start the local cooldown immediately; rushend extends it from the finish.
+		apl.bossRushNextAt = math.max(apl.bossRushNextAt, os.clock() + TIMINGS.BossRushInterval)
 		log("boss rush started:", rush.id)
 		setMode("rush", 20)
 		return true
