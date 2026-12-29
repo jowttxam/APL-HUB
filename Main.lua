@@ -5,7 +5,7 @@
 -- Visual startup diagnostics. Test only in a project you own or are authorized to test.
 local fatalReport
 local function main()
-local statusGui, statusText, goalTitle, goalText, teamText, metricsText, stopButton
+local statusGui, statusText, goalTitle, goalText, metricsText, stopButton
 local running = true
 local stopCurrent
 
@@ -50,37 +50,53 @@ statusGui.DisplayOrder = 25
 statusGui.Parent = playerGui
 
 local WHITE = Color3.fromRGB(245, 245, 245)
-local BLACK = Color3.fromRGB(15, 15, 15)
-local GREY = Color3.fromRGB(155, 155, 155)
-local EDGE = Color3.fromRGB(65, 65, 65)
+local BLACK = Color3.fromRGB(17, 17, 17)
+local GREY = Color3.fromRGB(161, 161, 161)
+local EDGE = Color3.fromRGB(56, 56, 56)
+local HEIGHT, HEADER = 392, 43
 local panel = Instance.new("Frame")
 panel.AnchorPoint = Vector2.new(0.5, 0)
 panel.Position = UDim2.new(0.5, 0, 0, 12)
-panel.Size = UDim2.new(0.90, 0, 0, 260)
+panel.Size = UDim2.new(0.92, 0, 0, HEIGHT)
 panel.BackgroundColor3 = BLACK
 panel.BorderSizePixel = 1
 panel.BorderColor3 = WHITE
+panel.ClipsDescendants = true
 panel.Parent = statusGui
 local limit = Instance.new("UISizeConstraint")
-limit.MaxSize = Vector2.new(430, 260)
+limit.MaxSize = Vector2.new(540, HEIGHT)
 limit.Parent = panel
+local viewportScale = Instance.new("UIScale")
+viewportScale.Scale = 1
+viewportScale.Parent = panel
+local viewportConnection
+local camera = workspace.CurrentCamera
+local function adjustScale()
+	local current = workspace.CurrentCamera
+	if current then
+		viewportScale.Scale = math.clamp((current.ViewportSize.Y - 24) / HEIGHT, 0.55, 1)
+	end
+end
+adjustScale()
+if camera then viewportConnection = camera:GetPropertyChangedSignal("ViewportSize"):Connect(adjustScale) end
 
 local stripe = Instance.new("Frame")
-stripe.Size = UDim2.new(1, 0, 0, 3)
+stripe.Position = UDim2.fromOffset(12, 11)
+stripe.Size = UDim2.new(1, -24, 0, 3)
 stripe.BackgroundColor3 = WHITE
 stripe.BorderSizePixel = 0
 stripe.Parent = panel
 
 local header = Instance.new("Frame")
-header.Position = UDim2.new(0, 0, 0, 3)
-header.Size = UDim2.new(1, 0, 0, 38)
+header.Position = UDim2.fromOffset(0, 15)
+header.Size = UDim2.new(1, 0, 0, HEADER - 15)
 header.BackgroundTransparency = 1
 header.Active = true
 header.Parent = panel
 
 local content = Instance.new("Frame")
-content.Position = UDim2.new(0, 0, 0, 41)
-content.Size = UDim2.new(1, 0, 0, 219)
+content.Position = UDim2.fromOffset(0, HEADER)
+content.Size = UDim2.new(1, 0, 0, HEIGHT - HEADER)
 content.BackgroundTransparency = 1
 content.Parent = panel
 
@@ -98,10 +114,18 @@ local function makeLabel(parent, x, y, h, size, color)
 	t.Parent = parent
 	return t
 end
-local title = makeLabel(header, 12, 0, 38, 17)
-title.Size = UDim2.new(1, -64, 0, 38)
+local function lineAt(parent, y)
+	local line = Instance.new("Frame")
+	line.Position = UDim2.fromOffset(12, y)
+	line.Size = UDim2.new(1, -24, 0, 1)
+	line.BackgroundColor3 = EDGE
+	line.BorderSizePixel = 0
+	line.Parent = parent
+end
+local title = makeLabel(header, 12, 0, HEADER - 15, 16)
+title.Size = UDim2.new(1, -64, 1, 0)
 title.Font = Enum.Font.GothamBold
-title.Text = "APL   /   META"
+title.Text = "APL / META"
 title.Active = true
 
 local function makeButton(parent, text, position, size)
@@ -113,48 +137,111 @@ local function makeButton(parent, text, position, size)
 	b.Text = text
 	b.TextColor3 = BLACK
 	b.Font = Enum.Font.GothamBold
-	b.TextSize = 13
+	b.TextSize = 12
 	b.Parent = parent
 	return b
 end
 
-local toggleButton = makeButton(header, "-", UDim2.new(1, -40, 0, 6), UDim2.new(0, 30, 0, 26))
+local toggleButton = makeButton(header, "-", UDim2.new(1, -42, 0, 1), UDim2.fromOffset(30, 24))
+toggleButton.BackgroundTransparency = 1
+toggleButton.TextColor3 = WHITE
+toggleButton.TextSize = 18
 local collapsed = false
 toggleButton.Activated:Connect(function()
 	collapsed = not collapsed
 	content.Visible = not collapsed
-	panel.Size = UDim2.new(0.90, 0, 0, collapsed and 41 or 260)
+	panel.Size = UDim2.new(0.92, 0, 0, collapsed and HEADER or HEIGHT)
 	toggleButton.Text = collapsed and "+" or "-"
 end)
 
-local divider = Instance.new("Frame")
-divider.Size = UDim2.new(1, 0, 0, 1)
-divider.BackgroundColor3 = EDGE
-divider.BorderSizePixel = 0
-divider.Parent = content
+lineAt(content, 0)
+local raidTitle = makeLabel(content, 12, 7, 18, 11, GREY)
+raidTitle.Text = "RAID PROGRESSION"
+local raidModeText = makeLabel(content, 12, 25, 24, 19)
+raidModeText.Font = Enum.Font.GothamBold
+raidModeText.Text = "LOADING"
+local raidTargetText = makeLabel(content, 12, 50, 20, 12, GREY)
+raidTargetText.Text = "Waiting for game data"
+lineAt(content, 76)
 
-statusText = makeLabel(content, 12, 5, 32, 12, GREY)
-statusText.Text = "Loading..."
-local goalBox = Instance.new("Frame")
-goalBox.Position = UDim2.new(0, 12, 0, 41)
-goalBox.Size = UDim2.new(1, -24, 0, 77)
-goalBox.BackgroundColor3 = Color3.fromRGB(24, 24, 24)
-goalBox.BorderSizePixel = 1
-goalBox.BorderColor3 = WHITE
-goalBox.Parent = content
-goalTitle = makeLabel(goalBox, 10, 3, 20, 12, GREY)
-goalTitle.Font = Enum.Font.GothamBold
+-- Four fixed columns: no rarity panels or sprite background decorations.
+local row = Instance.new("Frame")
+row.Position = UDim2.fromOffset(12, 83)
+row.Size = UDim2.new(1, -24, 0, 137)
+row.BackgroundTransparency = 1
+row.Parent = content
+local heroCards = {}
+for i = 1, 4 do
+	local col = Instance.new("Frame")
+	col.Name = "HeroColumn" .. i
+	col.Position = UDim2.new((i - 1) / 4, 2, 0, 0)
+	col.Size = UDim2.new(0.25, -4, 1, 0)
+	col.BackgroundTransparency = 1
+	col.ClipsDescendants = true
+	col.Parent = row
+	local imageHolder = Instance.new("Frame")
+	imageHolder.Name = "TransparentHero"
+	imageHolder.Position = UDim2.fromOffset(2, 0)
+	imageHolder.Size = UDim2.new(1, -4, 0, 80)
+	imageHolder.BackgroundTransparency = 1
+	imageHolder.ClipsDescendants = true
+	imageHolder.Parent = col
+	local noImage = makeLabel(imageHolder, 1, 0, 80, 10, GREY)
+	noImage.TextXAlignment = Enum.TextXAlignment.Center
+	noImage.Text = "—"
+	local name = makeLabel(col, 1, 82, 34, 12, WHITE)
+	name.TextXAlignment = Enum.TextXAlignment.Center
+	name.TextScaled = true
+	name.Font = Enum.Font.GothamMedium
+	name.Text = "Empty slot"
+	local nameSize = Instance.new("UITextSizeConstraint")
+	nameSize.MinTextSize = 8
+	nameSize.MaxTextSize = 13
+	nameSize.Parent = name
+	local stars = makeLabel(col, 1, 118, 18, 14, WHITE)
+	stars.TextXAlignment = Enum.TextXAlignment.Center
+	stars.TextScaled = true
+	stars.Text = "☆☆☆☆☆"
+	local starSize = Instance.new("UITextSizeConstraint")
+	starSize.MinTextSize = 9
+	starSize.MaxTextSize = 14
+	starSize.Parent = stars
+	heroCards[i] = { holder = imageHolder, placeholder = noImage, name = name, stars = stars }
+end
+
+lineAt(content, 225)
+goalTitle = makeLabel(content, 12, 231, 18, 11, GREY)
 goalTitle.Text = "NEXT GOAL"
-goalText = makeLabel(goalBox, 10, 24, 49, 14)
-goalText.Text = "Waiting for roster..."
+goalText = makeLabel(content, 12, 250, 31, 14, WHITE)
 goalText.Font = Enum.Font.GothamBold
-teamText = makeLabel(content, 12, 122, 50, 12, WHITE)
-teamText.Text = "TEAM  /  Loading..."
-metricsText = makeLabel(content, 12, 177, 30, 12, GREY)
-metricsText.Size = UDim2.new(1, -96, 0, 30)
-metricsText.Text = "Gems  -   |   Power  -"
-
-stopButton = makeButton(content, "STOP", UDim2.new(1, -72, 0, 180), UDim2.new(0, 60, 0, 28))
+goalText.Text = "Waiting for roster..."
+local progressTrack = Instance.new("Frame")
+progressTrack.Position = UDim2.fromOffset(12, 286)
+progressTrack.Size = UDim2.new(1, -24, 0, 4)
+progressTrack.BackgroundColor3 = EDGE
+progressTrack.BorderSizePixel = 0
+progressTrack.Parent = content
+local progressFill = Instance.new("Frame")
+progressFill.Size = UDim2.new(0, 0, 1, 0)
+progressFill.BackgroundColor3 = WHITE
+progressFill.BorderSizePixel = 0
+progressFill.Parent = progressTrack
+local timerLabel = makeLabel(content, 12, 294, 20, 11, GREY)
+timerLabel.Text = "NEXT TEAM CHECK"
+timerLabel.Size = UDim2.new(0.72, -12, 0, 20)
+local timerValue = makeLabel(content, 12, 294, 20, 13, WHITE)
+timerValue.TextXAlignment = Enum.TextXAlignment.Right
+timerValue.Font = Enum.Font.GothamBold
+timerValue.Text = "—"
+metricsText = makeLabel(content, 12, 318, 17, 11, GREY)
+metricsText.Size = UDim2.new(1, -84, 0, 17)
+metricsText.Text = "Gems —"
+statusText = makeLabel(content, 12, 335, 12, 10, GREY)
+statusText.Size = UDim2.new(1, -84, 0, 12)
+statusText.TextWrapped = false
+statusText.TextTruncate = Enum.TextTruncate.AtEnd
+statusText.Text = "Loading..."
+stopButton = makeButton(content, "STOP", UDim2.new(1, -65, 0, 318), UDim2.fromOffset(53, 24))
 stopButton.Activated:Connect(function()
 	running = false
 	if stopCurrent then stopCurrent() end
@@ -193,6 +280,7 @@ end)
 statusGui.Destroying:Connect(function()
 	dragConnection:Disconnect()
 	releaseConnection:Disconnect()
+	if viewportConnection then viewportConnection:Disconnect() end
 end)
 
 report("START", "GUI ready")
@@ -1032,6 +1120,62 @@ local function autoCrests(data)
 		end
 	end
 end
+local function updateHeroCard(card, data, uid)
+	if type(uid) ~= "string" or uid == "" then uid = nil end
+	local hero = uid and heroInfo(data, uid)
+	card.name.Text = hero and hero.name or "Empty slot"
+	local grade = hero and tonumber(data.owned and data.owned[uid]) or 0
+	local maxGrade = math.max(1, math.min(10, math.floor(tonumber(Modules.Balance.MaxGrade) or 5)))
+	grade = math.clamp(math.floor(grade or 0), 0, maxGrade)
+	card.stars.Text = string.rep("★", grade) .. string.rep("☆", maxGrade - grade)
+	local imageKey = hero and (tostring(uid) .. ":" .. tostring(hero.evolved)) or ""
+	if card.imageKey == imageKey and card.image then
+		if card.image.IsLoaded then card.placeholder.Visible = false; return end
+		if os.clock() < (card.retryAt or 0) then return end
+		card.placeholder.Visible = true
+		card.placeholder.Text = "No image"
+	end
+	if card.imageKey == imageKey and (not hero or os.clock() < (card.retryAt or 0)) then return end
+	card.imageKey = imageKey
+	card.retryAt = os.clock() + 15
+	-- Destroy only the previous sprite; the label is the safe fallback.
+	for _, child in ipairs(card.holder:GetChildren()) do
+		if child ~= card.placeholder then child:Destroy() end
+	end
+	card.image = nil
+	card.placeholder.Visible = true
+	card.placeholder.Text = hero and "No image" or "—"
+	if not hero or type(Modules.UI.Sprite) ~= "function" then return end
+	-- The existing game helper renders the transparent full-body sprite directly.
+	-- No card, rarity color, cosmetic skin, or external image is created/fetched.
+	local ok, sprite = pcall(Modules.UI.Sprite, card.holder, uid, hero.evolved == true, {
+		Size = UDim2.fromScale(1, 1), Position = UDim2.fromOffset(0, 0),
+		ZIndex = card.holder.ZIndex + 1, skin = false, full = true,
+	})
+	if ok and typeof(sprite) == "Instance" and sprite:IsA("ImageLabel") and sprite.Image ~= "" then
+		sprite.BackgroundTransparency = 1
+		sprite.BorderSizePixel = 0
+		sprite.ScaleType = Enum.ScaleType.Fit
+		card.image = sprite
+		card.placeholder.Visible = not sprite.IsLoaded
+		card.placeholder.Text = "Loading..."
+	else
+		for _, child in ipairs(card.holder:GetChildren()) do
+			if child ~= card.placeholder then child:Destroy() end
+		end
+	end
+end
+local function updateRaidTimer()
+	local loss = raidProgress.loss
+	if loss then
+		local remaining = math.ceil(math.clamp(3600 - (os.clock() - loss.checkedAt), 0, 3600))
+		progressFill.Size = UDim2.new(1 - remaining / 3600, 0, 1, 0)
+		timerValue.Text = string.format("%02d:%02d", math.floor(remaining / 60), remaining % 60)
+	else
+		progressFill.Size = UDim2.new(0, 0, 1, 0)
+		timerValue.Text = "—"
+	end
+end
 local function refreshMetaPanel(data)
 	local found = targetRoster(data)
 	local goal, phase
@@ -1049,26 +1193,44 @@ local function refreshMetaPanel(data)
 			if not found[i] then phase, goal = "COLLECT", "Summon " .. TARGETS[i].name break end
 		end
 	end
-	if not goal then
-		phase, goal = "COMPLETE", "All 8 found: summon for stars / improve builds"
-	end
+	if not goal then phase, goal = "COMPLETE", "All 8 found: summon for stars / improve builds" end
+	local diffId = raidProgress.nextDiff
+	local diff = Modules.Raid.Diffs and Modules.Raid.Diffs[diffId]
+	local bossKey = Modules.Raid.BossKey
+	local boss = Modules.Raid.Bosses and Modules.Raid.Bosses[bossKey]
+	local bossName = (bossKey == "raid_gun" and "Gun Devil Raid") or (type(boss) == "table" and boss.name) or "Raid"
+	raidTargetText.Text = "Target: " .. bossName .. (diff and (" / " .. tostring(diff.name or diffId)) or "")
+	local modeNames = { infinite = "FARMING / INFINITE", story = "STORY", rush = "BOSS RUSH",
+		worldboss = "WORLD BOSS", raid = "RAID", unknown = "LOADING" }
+	raidModeText.Text = modeNames[modeState.cur] or string.upper(tostring(modeState.cur))
 	if raidProgress.loss then
-		local remaining = math.max(0, 3600 - (os.clock() - raidProgress.loss.checkedAt))
-		phase = "RAID " .. tostring(raidProgress.nextDiff) .. " / FARM"
-		goal = "Upgrade stars / traits / gear; recheck in " .. math.ceil(remaining / 60) .. " min"
+		phase = "RAID " .. tostring(diffId) .. " / FARM"
+		goal = "Improve Raid team: stars / traits / gear"
 	elseif raidProgress.active then
-		phase, goal = "RAID", "Fighting difficulty " .. tostring(raidProgress.nextDiff)
+		raidModeText.Text = "RAID IN PROGRESS"
+		phase, goal = "RAID", "Fighting difficulty " .. tostring(diffId)
 	elseif readyRaid(found) and not raidProgress.complete and phase == "COMPLETE" then
-		phase, goal = "RAID", "Prepare difficulty " .. tostring(raidProgress.nextDiff)
+		phase, goal = "RAID", "Prepare difficulty " .. tostring(diffId)
 	end
+	if raidProgress.complete then raidTitle.Text = "RAID PROGRESSION / CLEARED" else raidTitle.Text = "RAID PROGRESSION" end
 	goalTitle.Text = "NEXT GOAL  |  " .. phase
 	goalText.Text = goal
-	local names, count = {}, 0
-	for _, uid in ipairs(data.team or {}) do table.insert(names, heroInfo(data, uid).name) end
-	for _ in pairs(found) do count = count + 1 end
-	teamText.Text = "POOL " .. count .. "/8  |  " .. table.concat(names, " / ")
-	metricsText.Text = "Gem " .. tostring(data.gems or 0) .. " | Reserve " .. tostring(awakenReserve(data))
+	-- Same visual ordering as the reference: back L, back R, front R, front L.
+	local order = {3, 4, 2, 1}
+	local count = 0
+	for _, _ in pairs(found) do count = count + 1 end
+	for i = 1, 4 do updateHeroCard(heroCards[i], data, (data.team or {})[order[i]]) end
+	metricsText.Text = "Pool " .. count .. "/8   |   Gems " .. tostring(data.gems or 0)
+	updateRaidTimer()
 end
+
+-- UI-only timer: does not start battles or alter farming/check intervals.
+task.spawn(function()
+	while apl.alive and statusGui.Parent do
+		updateRaidTimer()
+		task.wait(1)
+	end
+end)
 
 local RARITY_RANK = {
 	None = 0,
