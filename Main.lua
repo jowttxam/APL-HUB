@@ -307,11 +307,16 @@ local DEFAULT_CONFIG = {
 		["World Boss"] = true,
 		["Pets"] = true,
 		["Gear"] = true,
-		["Upgrade Gear"] = false,
+		["Upgrade Gear"] = true,
+		["Reforge Gear"] = true,
+		["Limit Break Gear"] = true,
+		["Farm Gear"] = true,
 		["Guild"] = true,
 		["Claim Rewards"] = true,
 	},
 	GemReserve = 0,
+	GearOreReserve = 0, -- additional reserve, on top of target awakening medal costs
+	GearFarmInterval = 600, -- prioritise Infinite income between targeted Story replays
 	SalvageGear = "Common",
 	SellSparePets = true,
 	-- Active codes reported by Dexerto / GAMES.GG on 2026-12-27.
@@ -414,6 +419,7 @@ local modulePaths = {
 	UI = {"Client", "UI"},
 	Defs = {"Shared", "Defs"},
 	Meta = {"Shared", "Meta"},
+	Equip = {"Shared", "Equip"},
 	Balance = {"Shared", "Balance"},
 	Banner = {"Client", "Screens", "BannerUI"},
 	Story = {"Shared", "Story"},
@@ -429,6 +435,10 @@ local function unavailable(label, reason)
 		config.Todo["Traits"] = false
 		table.insert(disabledFeatures, "Traits")
 		report("SKIP", "Traits disabled: " .. reason)
+	elseif label == "Equip" then
+		config.Todo["Gear"] = false
+		table.insert(disabledFeatures, "Gear (catalog unavailable)")
+		report("SKIP", "Gear disabled: " .. reason)
 	elseif label == "Banner" then
 		config.Todo["Summon"] = false
 		table.insert(disabledFeatures, "Summon")
@@ -860,7 +870,7 @@ local TARGETS = {
 	{ name = "Requiem Gangster", role = "healer", aliases = {"Requiem Gangstar", "Golden Gangstar"} },
 	{ name = "King of Curses", role = "dps", aliases = {"Lord of Curses", "Cursed King"} },
 	{ name = "Demon Lord of Tempest", role = "dps", aliases = {"Demon Lord of the Storm", "Demon Lord of the Tempest", "Storm Slime", "Tempest Slime"} },
-	{ name = "Conqueror of Flames", role = "dps", aliases = {"All-Creation Devil", "Devil's Footprints"} },
+	{ name = "Conqueror of Flames", role = "dps", aliases = {"Masked Flame Swordswoman", "Masked Flame Swordsman", "Flame Unmasked"} },
 	{ name = "Bankai Captain", role = "healer", aliases = {"Unbound Captain", "Braided Captain"} },
 	{ name = "Chief of Kingdom of Science", role = "support", aliases = {"Chief of the Kingdom of Science", "Chief of the Science Village", "Stone World Scientist"} },
 }
@@ -887,15 +897,43 @@ local function targetIndex(data, uid)
 		end
 	end
 end
+-- The live catalog is authoritative for new units. Wiki kit distinctions resolve
+-- utility heroes even when an older version labels every buffer as HEALER.
+local roleByName = {}
+for role, names in pairs({
+	support = {"Stone World Scientist", "Chief of Kingdom of Science", "Chief of the Kingdom of Science",
+		"Chief of the Science Village", "White Hawk", "Wing of Darkness", "Sleigh Beggy", "Dragon's Curse",
+		"Water Goddess", "Goddess of the Sacred Flood", "Contract Queen", "Krampus",
+		"Sky Dragon Slayer", "Sky Wyrm Healer", "Dragon Force Slayer", "Seal Mage", "Anti-Bird Seal Mage"},
+	healer = {"Golden Gangstar", "Requiem Gangster", "Requiem Gangstar", "Braided Captain",
+		"Bankai Captain", "Unbound Captain", "Silver Princess", "Goddess of Light", "Hairpin Healer",
+		"Rejection Princess", "Cleaver Doctor", "No-Death Doctor", "Reindeer Doctor", "Monster Point Doctor",
+		"Surgeon Pirate", "Room Surgeon"},
+	dps = {"Wind Spirit Mage", "Spirit Saint", "Devil's Footprints", "All-Creation Devil",
+		"Masked Flame Swordswoman", "Conqueror of Flames", "Flame Unmasked"},
+}) do
+	for _, name in ipairs(names) do roleByName[normalizeName(name)] = role end
+end
+local function resolveRole(uid, base, form, target)
+	if target then return TARGETS[target].role end
+	local role = roleByName[normalizeName(type(form) == "table" and form.name)]
+		or roleByName[normalizeName(type(base) == "table" and base.name)]
+	if role then return role end
+	local ok, live = pcall(Modules.Defs.Role, uid)
+	if ok and (live == "tank" or live == "dps" or live == "healer" or live == "support") then return live end
+	local class = type(form) == "table" and form.class or (type(base) == "table" and base.class)
+	if class == "tank" or class == "healer" or class == "support" then return class end
+	if class == "fighter" or class == "ranged" then return "dps" end
+	return "unknown"
+end
 local function heroInfo(data, uid)
-	local _, role = pcall(Modules.Defs.Role, uid)
 	local evolved = data.evo and data.evo[uid] == true
 	local _, form = pcall(Modules.Defs.Form, uid, evolved)
 	local base = Modules.Defs.Chars and Modules.Defs.Chars[uid]
 	local idx = targetIndex(data, uid)
 	return { k = uid, p = heroPower(data, uid), target = idx, evolved = evolved,
 		name = type(form) == "table" and form.name or (base and base.name) or tostring(uid),
-		role = idx and TARGETS[idx].role or (type(role) == "string" and role or "dps") }
+		role = resolveRole(uid, base, form, idx) }
 end
 local function targetRoster(data)
 	local found = {}
@@ -959,6 +997,9 @@ local function autoSummon(data)
 		cost = okCost and tonumber(cost) or nil
 		if not cost or cost <= 0 then return end
 		local reserve = awakenReserve(current)
+		if isEnabled("Gear") and (isEnabled("Upgrade Gear") or isEnabled("Limit Break Gear")) then
+			reserve = reserve + (tonumber(apl.gearGemReserve) or 0)
+		end
 		if (tonumber(current.gems) or 0) - reserve < cost then return end
 		-- Awaken eligible pool units before any further paid rolls.
 		for _, hero in pairs(targetRoster(current)) do
@@ -1276,39 +1317,110 @@ task.spawn(function()
 	end
 end)
 
-local RARITY_RANK = {
-	None = 0,
-	Common = 1,
-	Rare = 2,
-	Epic = 3,
+-- Role-aware item profiles. Live item stats/roll ranges come from Shared.Equip.
+-- Wiki recommendations are small preference/role hints, never a substitute for actual stats.
+local GearBuild = {
+	weights = {
+		dps = { atk=.08, crit=9, critDmg=5, spd=10, sp=7, en=4, ls=2 },
+		tank = { hp=.008, dr=18, dodge=14, ls=4 },
+		healer = { heal=20, en=12, spd=12, hp=.004, dr=4, dodge=3 },
+		support = { en=18, spd=13, hp=.004, dr=4, dodge=3, heal=4 },
+	},
+	hints = {},
 }
-
-local function evalHeroWithGear(data, heroUid, equipSlots)
-	local equipCopy = {}
-	for k, v in pairs(data.equip or {}) do
-		equipCopy[k] = v
+for role, names in pairs({
+	dps = {"Longclaw Gauntlet", "Gun Devil's Maw", "Fused Devil Scythe", "Slime Lord's Katana",
+		"Staff of Seven Jewels", "Event Horizon", "Lance of the First", "Hellfire Fang"},
+	tank = {"Brute Horn Helm", "Undying Rose Bulwark", "Abyssal Carapace", "Dragon Emperor Robe",
+		"Ribcage Plate"},
+	support = {"Control Chain", "Crown of the Black Eclipse", "Eclipse Scepter", "Gun Devil Heart",
+		"Crown of the Void", "High Shaman Crown", "Hunter's Book", "Kargalgan Staff"},
+}) do
+	for _, name in ipairs(names) do GearBuild.hints[normalizeName(name)] = role end
+end
+function GearBuild.def(piece)
+	if type(piece) ~= "table" or not Modules.Equip then return nil end
+	local ok, def = pcall(Modules.Equip.Def, piece.t)
+	return ok and type(def) == "table" and def or nil
+end
+function GearBuild.compatible(piece, role)
+	local def = GearBuild.def(piece)
+	if not def or not GearBuild.weights[role] or type(def.stats) ~= "table" then return false end
+	local hint = GearBuild.hints[normalizeName(def.name)]
+	if hint and hint ~= role and not (hint == "support" and role == "healer") then return false end
+	local st = {}
+	for _, key in ipairs(def.stats) do st[key] = true end
+	if role == "dps" then
+		return (st.atk and (st.crit or st.critDmg or st.spd or st.sp or st.en)) or (st.crit and st.critDmg)
+	elseif role == "tank" then
+		return st.hp and (st.dr or st.dodge or st.ls) or (st.dr and st.dodge)
+	elseif role == "healer" then
+		return st.heal or st.en or (st.spd and st.hp)
 	end
+	return st.en or (st.spd and (st.hp or st.heal)) or (hint == "support")
+end
+function GearBuild.score(piece, role)
+	if not GearBuild.compatible(piece, role) then return 0 end
+	local ok, values = pcall(Modules.Equip.Value, piece)
+	if not ok or type(values) ~= "table" then return 0 end
+	local score = 0
+	for key, weight in pairs(GearBuild.weights[role]) do
+		score = score + math.max(0, tonumber(values[key]) or 0) * weight
+	end
+	local def = GearBuild.def(piece)
+	local hint = def and GearBuild.hints[normalizeName(def.name)]
+	if hint == role or (role == "healer" and hint == "support") then score = score * 1.1 end
+	return score
+end
+function GearBuild.quality(piece)
+	local ok, q = pcall(Modules.Equip.Quality, piece)
+	return ok and tonumber(q) or nil
+end
+function GearBuild.grade(piece)
+	local ok, g = pcall(Modules.Equip.Grade, piece)
+	return ok and type(g) == "table" and g.id or nil
+end
+function GearBuild.order(data)
+	local rows = {}
+	for slot, uid in ipairs(data.team or {}) do
+		local hero = heroInfo(data, uid)
+		local role = hero.role
+		local priority = ({dps=1, tank=2, healer=3, support=4})[role] or 5
+		table.insert(rows, {uid=uid, hero=hero, slot=slot, priority=priority})
+	end
+	table.sort(rows, function(a,b)
+		if a.priority ~= b.priority then return a.priority < b.priority end
+		if a.priority == 1 and a.slot ~= b.slot then
+			-- Front Right is normally the main carry; otherwise retain lineup order.
+			if a.slot == 2 or b.slot == 2 then return a.slot == 2 end
+		end
+		return a.slot < b.slot
+	end)
+	return rows
+end
+local function evalHeroWithGear(data, heroUid, equipSlots, knownRole)
+	local equipCopy = {}
+	for k, v in pairs(data.equip or {}) do equipCopy[k] = v end
 	equipCopy[heroUid] = equipSlots
 	local candidate = setmetatable({ equip = equipCopy }, { __index = data })
 	local ok, stats = pcall(Modules.Meta.FighterStats, candidate, heroUid)
 	if not ok or type(stats) ~= "table" then return 0 end
-	local role = heroInfo(data, heroUid).role
+	local role = knownRole or heroInfo(data, heroUid).role
 	local hp, atk = tonumber(stats.hp) or 0, tonumber(stats.atk) or 0
 	local dr, dodge = tonumber(stats.dr) or 0, tonumber(stats.dodge) or 0
-	local gain, sp = tonumber(stats.gain) or 1, tonumber(stats.sp) or 1
+	local gain, sp = tonumber(stats.gain) or 25, tonumber(stats.sp) or 1
 	local interval = math.max(0.1, tonumber(stats.interval) or 1)
 	local crit, mult = tonumber(stats.crit) or 0, tonumber(stats.critMult) or 1
 	if role == "tank" then
-		local value = hp / math.max(0.1, (1-dr)*(1-dodge))
-		for _, gid in ipairs(equipSlots) do
-			local g = data.gear and data.gear[gid]
-			if g and (g.t == "eq_rd_ribs" or g.t == "eq_bl_helm") then value = value * 1.12 end
-		end
-		return value
-	elseif role == "support" or role == "healer" then
-		return 1000 * gain * sp * (1 + (tonumber(stats.heal) or 0)) / interval + hp * 0.05
+		return hp / math.max(0.1, (1-dr)*(1-dodge)) * (1 + (tonumber(stats.ls) or 0))
+	elseif role == "healer" then
+		return 1000 * gain * (1 + (tonumber(stats.heal) or 0)) / interval + hp * .05
+	elseif role == "support" then
+		return 1000 * gain / interval + hp * .05
+	elseif role == "dps" then
+		return atk * (1 + crit * math.max(0,mult-1)) * (0.65 + .35*sp*gain/25) / interval
 	end
-	return atk * (1 + crit * math.max(0, mult-1)) * sp / interval
+	return 0
 end
 
 -- Equipment is shared between the currently selected four fighters.
@@ -1361,24 +1473,75 @@ local function hasBenchGear(data, active)
 	end
 	return false
 end
+-- Allocate across the whole active team, not just unowned gear. Each item and
+-- item type may only be assigned once per hero. This fixes gear stuck on the wrong role.
+function GearBuild.plan(data, slots)
+	local result, used = {}, {}
+	for _, row in ipairs(GearBuild.order(data)) do
+		for slot=1,slots do
+			local gid = (data.equip[row.uid] or {})[slot]
+			local piece = data.gear[gid or ""]
+			if piece and (row.hero.role=="unknown" or not GearBuild.def(piece)) then used[gid]=true end
+		end
+	end
+	for _, row in ipairs(GearBuild.order(data)) do
+		local uid, role = row.uid, row.hero.role
+		local desired, types = {}, {}
+		local worn = data.equip[uid] or {}
+		for slot = 1, slots do
+			local best, bestScore = "", 0
+			local current = data.gear[worn[slot] or ""]
+			if role == "unknown" or (current and not GearBuild.def(current)) then
+				if current then best = worn[slot] end
+			else
+				local base = table.clone(desired)
+				for k=slot,slots do base[k]="" end
+				local baseline = evalHeroWithGear(data, uid, base, role)
+				for gid, piece in pairs(data.gear) do
+					if type(gid) == "string" and type(piece) == "table" and not used[gid] and not types[piece.t] then
+						local score = GearBuild.score(piece, role)
+						if score > 0 and baseline > 0 then
+							local candidate = table.clone(base)
+							candidate[slot]=gid
+							local value=evalHeroWithGear(data, uid, candidate, role)
+							if value > 0 then score=score*.25+math.max(0,(value-baseline)/baseline)*100 end
+						end
+						if score > 0 and (score > bestScore + 1e-6 or (math.abs(score-bestScore) <= 1e-6
+							and (gid == worn[slot] or (best ~= worn[slot] and gid < best)))) then
+							best, bestScore = gid, score
+						end
+					end
+				end
+			end
+			desired[slot] = best
+			if best ~= "" then
+				used[best]=true
+				local kind=data.gear[best].t
+				if kind then types[kind]=true end
+			end
+		end
+		result[uid] = desired
+	end
+	return result
+end
 local function syncGearForTeam(data)
 	gearState.lastTeam = nil
-	if not canManageGear() or type(data.team) ~= "table" or #data.team == 0 then return nil end
+	if not Modules.Equip or not canManageGear() or type(data.team) ~= "table" or #data.team == 0 then return nil end
 	local expected = table.clone(data.team)
 	local curData = activeGearData(expected)
-	if not curData then return nil end
+	if not curData or curData.smithPending then return nil end
 	local active, gearSlots = {}, gearSlotsCount()
 	for _, uid in ipairs(expected) do active[uid] = true end
-
-	-- Take off every item worn by fighters that are not in the active lineup.
-	-- Snapshot the list first, and check each slot against live data before changing it.
+	local desired = GearBuild.plan(curData, gearSlots)
+	-- First release bench gear and any active piece moving to a different slot.
 	local toRemove = {}
 	for uid, slots in pairs(curData.equip) do
-		if not active[uid] and type(slots) == "table" then
+		if type(slots) == "table" then
 			for slot = 1, gearSlots do
 				local gid = slots[slot]
-				if type(gid) == "string" and gid ~= "" then
-					table.insert(toRemove, { uid = uid, slot = slot, gid = gid })
+				local want = desired[uid] and desired[uid][slot] or ""
+				if type(gid) == "string" and gid ~= "" and gid ~= want then
+					table.insert(toRemove, {uid=uid, slot=slot, gid=gid})
 				end
 			end
 		end
@@ -1387,51 +1550,26 @@ local function syncGearForTeam(data)
 		curData = activeGearData(expected)
 		if not curData then return nil end
 		local worn = curData.equip[entry.uid]
-		if worn and worn[entry.slot] and worn[entry.slot] ~= "" then
+		if worn and worn[entry.slot] == entry.gid then
 			local res = invokeRemote("Gear", "unequip", entry.uid, entry.slot)
 			if not (res and res.ok) then return nil end
 			curData = waitForGearSlot(expected, entry.uid, entry.slot, "")
 			if not curData then return nil end
-			log("gear released", entry.uid, entry.slot)
-		end
+		elseif worn and worn[entry.slot] and worn[entry.slot] ~= "" then return nil end
 	end
-
-	-- Equip only active fighters, using the existing role-based scoring.
-	-- Read current ownership after every server-confirmed mutation to avoid double-equipping.
 	for _, uid in ipairs(expected) do
 		for slot = 1, gearSlots do
 			curData = activeGearData(expected)
 			if not curData then return nil end
-			local slots = curData.equip[uid] or {}
-			local heroSlots = {}
-			for i = 1, gearSlots do heroSlots[i] = slots[i] or "" end
-			local bestGid, bestScore = heroSlots[slot], evalHeroWithGear(curData, uid, heroSlots)
-			local owners, usedTypes = mapGearOwners(curData), {}
-			for other = 1, gearSlots do
-				local g = curData.gear[heroSlots[other]]
-				if other ~= slot and g and g.t then usedTypes[g.t] = true end
-			end
-			for gid, g in pairs(curData.gear) do
-				if type(g) == "table" and type(gid) == "string" and not owners[gid]
-					and g.t and not usedTypes[g.t] then
-					local candidate = table.clone(heroSlots)
-					candidate[slot] = gid
-					local score = evalHeroWithGear(curData, uid, candidate)
-					if score > bestScore + 0.5 then
-						bestGid, bestScore = gid, score
-					end
-				end
-			end
-			if bestGid ~= heroSlots[slot] then
-				-- Revalidate before calling the server, especially after a long inventory scan.
-				curData = activeGearData(expected)
-				if not curData then return nil end
-				if mapGearOwners(curData)[bestGid] then return nil end
-				local res = invokeRemote("Gear", "equip", uid, slot, bestGid)
+			local want = desired[uid][slot]
+			local worn = (curData.equip[uid] or {})[slot] or ""
+			if want ~= "" and want ~= worn then
+				if worn ~= "" or not curData.gear[want] or mapGearOwners(curData)[want] then return nil end
+				local res = invokeRemote("Gear", "equip", uid, slot, want)
 				if not (res and res.ok) then return nil end
-				curData = waitForGearSlot(expected, uid, slot, bestGid)
+				curData = waitForGearSlot(expected, uid, slot, want)
 				if not curData then return nil end
-				log("gear", bestGid, "->", uid, "slot", slot)
+				log("gear", want, "->", heroInfo(curData, uid).name, "slot", slot)
 			end
 		end
 	end
@@ -1440,6 +1578,7 @@ local function syncGearForTeam(data)
 	gearState.lastTeam = expected
 	return curData
 end
+
 local function ensureTeamGear(data)
 	if not isEnabled("Gear") then return data end
 	if type(data.team) ~= "table" then return nil end
@@ -1450,34 +1589,220 @@ local function ensureTeamGear(data)
 	end
 	return syncGearForTeam(data)
 end
-local function autoGear(data)
-	local curData = syncGearForTeam(data)
-	if not curData then return false end
-	if isEnabled("Upgrade Gear") then
-		local expected = table.clone(curData.team)
-		local active = {}
-		for _, uid in ipairs(expected) do active[uid] = true end
-		local maxLevel = Modules.Meta.GearMaxLevel or 5
-		local upgrades = 0
-		for gid, uid in pairs(mapGearOwners(curData)) do
-			curData = activeGearData(expected)
-			if not curData then return false end
-			local g = curData.gear[gid]
-			if active[uid] and g and (g.l or 0) < maxLevel and upgrades < 4 then
-				local okCost, cost = pcall(Modules.Meta.UpgradeCost, g)
-				if okCost and (curData.gems or 0) - awakenReserve(curData) >= (tonumber(cost) or math.huge) then
-					local res = invokeRemote("Gear", "upgrade", gid)
-					if res and res.ok then
-						log("gear upgrade", gid, "+" .. tostring((g.l or 0) + 1))
-						upgrades = upgrades + 1
-					end
-					task.wait(0.4)
+function GearBuild.oreReserve(data)
+	local reserve = math.max(0, tonumber(config.GearOreReserve) or 0)
+	for _, hero in pairs(targetRoster(data)) do
+		if not hero.evolved then
+			local req = awakenReq(hero.k)
+			if not req then return math.huge end
+			if tonumber(req.medal) and req.medal > (tonumber(data.medals and data.medals[hero.k]) or 0) then
+				local ok, cost = pcall(Modules.Defs.MedalCraftCost, hero.k)
+				if not ok then return math.huge end
+				if tonumber(cost) then
+					reserve = reserve + math.max(0, tonumber(cost)) * (req.medal - (tonumber(data.medals and data.medals[hero.k]) or 0))
 				end
 			end
 		end
 	end
-	-- Do not auto-salvage: released equipment must stay available to the next lineup.
-	-- Exact build keep-lists are incomplete, so retain unassigned pieces as well.
+	return reserve
+end
+function GearBuild.investable(piece, hero)
+	return hero.target ~= nil and type(piece) == "table"
+		and ((tonumber(piece.r) or 0) >= 4 or (piece.r == 3 and GearBuild.hints[normalizeName((GearBuild.def(piece) or {}).name)] ~= nil))
+		and GearBuild.score(piece, hero.role) > 0
+end
+function GearBuild.activeItems(data)
+	local list = {}
+	for _, row in ipairs(GearBuild.order(data)) do
+		for slot, gid in ipairs(data.equip[row.uid] or {}) do
+			local piece = data.gear[gid]
+			if GearBuild.investable(piece, row.hero) then
+				table.insert(list, {gid=gid, uid=row.uid, hero=row.hero, slot=slot})
+			end
+		end
+	end
+	return list
+end
+function GearBuild.readAfter(expected, predicate)
+	for _ = 1, 12 do
+		local live = activeGearData(expected)
+		if not live then return nil end
+		if predicate(live) then return live end
+		task.wait(.2)
+	end
+	return nil
+end
+function GearBuild.resolvePending(data, expected)
+	local p = data.smithPending
+	if not p then return data end
+	if type(p) ~= "table" or type(p.s) ~= "table" then return nil end
+	local old = data.gear[p.id]
+	local owner = mapGearOwners(data)[p.id]
+	if not old or not owner then return nil end
+	local active = false
+	for _, uid in ipairs(expected) do if uid == owner then active = true end end
+	if not active then return nil end -- don't decide a manually opened roll on a bench item
+	local hero = heroInfo(data, owner)
+	if not GearBuild.investable(old, hero) then return nil end
+	local new = table.clone(old)
+	new.s = p.s
+	local oldScore, newScore = GearBuild.score(old, hero.role), GearBuild.score(new, hero.role)
+	local oldQ, newQ = GearBuild.quality(old), GearBuild.quality(new)
+	if not oldQ or not newQ then return nil end
+	local take = newScore > oldScore + 1e-6 and newQ + 1e-6 >= oldQ
+	local res = invokeRemote("Gear", take and "take" or "keep")
+	if not (res and res.ok) then return nil end
+	log("reforge", (GearBuild.def(old) or {}).name or p.id, take and "kept improvement" or "kept old", GearBuild.grade(take and new or old))
+	return GearBuild.readAfter(expected, function(live) return not live.smithPending end)
+end
+function GearBuild.pickReforge(data)
+	local rows = GearBuild.activeItems(data)
+	-- First bring every worthwhile DPS/tank/healer/support item to A. Only then
+	-- invest in S for the main carry. Quality is checked again after every roll.
+	for _, row in ipairs(rows) do
+		local q = GearBuild.quality(data.gear[row.gid])
+		if q and q < .7 then return row end
+	end
+	local primary
+	for _, row in ipairs(rows) do
+		if row.hero.role == "dps" then
+			primary = primary or row.uid
+			local q = GearBuild.quality(data.gear[row.gid])
+			if row.uid == primary and q and q < .9 then return row end
+		end
+	end
+end
+function GearBuild.reforge(data, expected)
+	for _ = 1, 4 do
+		if not data or not apl.alive then return nil end
+		if data.smithPending then
+			data = GearBuild.resolvePending(data, expected)
+			if not data then return nil end
+		end
+		local row = GearBuild.pickReforge(data)
+		if not row then break end
+		local item = data.gear[row.gid]
+		local ok, c = pcall(Modules.Meta.ReforgeCostOf, item)
+		local cost = ok and type(c) == "table" and tonumber(c.ore)
+		if not cost or cost <= 0 or (tonumber(data.ore) or 0) - GearBuild.oreReserve(data) < cost then break end
+		local res = invokeRemote("Gear", "reforge", row.gid)
+		if not (res and res.ok) then break end
+		data = GearBuild.readAfter(expected, function(live) return type(live.smithPending)=="table" and live.smithPending.id==row.gid end)
+		if not data then return nil end
+		data = GearBuild.resolvePending(data, expected)
+		task.wait(.3)
+	end
+	return data
+end
+function GearBuild.spare(data, gid, item)
+	local ok, dupes = pcall(Modules.Meta.BreakDupes, data, gid)
+	if not ok or type(dupes) ~= "table" then return nil end
+	-- Reserve enough copies for every compatible role in the planned pool.
+	local keep = 1
+	local roles = 0
+	for _, t in ipairs(TARGETS) do if GearBuild.compatible(item, t.role) then roles=roles+1 end end
+	keep = math.max(keep, roles)
+	local sameCount = 0
+	for _, g in pairs(data.gear) do if type(g)=="table" and g.t==item.t then sameCount=sameCount+1 end end
+	if sameCount <= keep then return nil end
+	local owners = mapGearOwners(data)
+	local oldQ = GearBuild.quality(item)
+	if not oldQ then return nil end
+	for _, copyId in ipairs(dupes) do
+		local copy = data.gear[copyId]
+		local q = copy and GearBuild.quality(copy)
+		-- Never consume equipped, locked, upgraded, A/S/X, or equally good copies.
+		if copyId ~= gid and copy and copy.t == item.t and copy.r == item.r and not copy.lk and not owners[copyId]
+			and (tonumber(copy.l) or 0)==0 and q and q < .7 and q < oldQ then
+			return copyId
+		end
+	end
+end
+function GearBuild.upgrade(data, expected)
+	local meta = Modules.Meta
+	local max = tonumber(meta.GearMaxLevel) or 5
+	local cap = math.min(10, tonumber(meta.GearBreakMax) or 10)
+	local actions = 0
+	for _, row in ipairs(GearBuild.activeItems(data)) do
+		if actions >= 4 then break end
+		data = activeGearData(expected)
+		if not data or data.smithPending then return nil end
+		local item = data.gear[row.gid]
+		if item and GearBuild.investable(item, row.hero) and mapGearOwners(data)[row.gid] == row.uid then
+			local lv = tonumber(item.l) or 0
+			local gems = (tonumber(data.gems) or 0) - awakenReserve(data)
+			local op, extra
+			if lv < max and isEnabled("Upgrade Gear") then
+				local ok, cost = pcall(meta.UpgradeCost, item)
+				if ok and tonumber(cost) and cost >= 0 and gems >= cost then op = "upgrade" end
+			elseif lv >= max and lv < cap and isEnabled("Limit Break Gear")
+				and (GearBuild.quality(item) or 0) >= .7 then
+				local ok, cost = pcall(meta.BreakCost, item)
+				local okNeed, need = pcall(meta.BreakNeed, item)
+				if ok and tonumber(cost) and cost >= 0 and gems >= cost and okNeed and need == 1 then
+					local copy = GearBuild.spare(data, row.gid, item)
+					if copy then op, extra = "limit", {copy} end
+				end
+			end
+			if op then
+				local res
+				if op=="limit" then res=invokeRemote("Gear", op, row.gid, extra)
+				else res=invokeRemote("Gear", op, row.gid) end
+				if res and res.ok then
+					actions = actions + 1
+					data = GearBuild.readAfter(expected, function(live)
+						return live.gear[row.gid] and (tonumber(live.gear[row.gid].l) or 0) > lv
+					end)
+					if not data then return nil end
+					log(op, row.hero.name, (GearBuild.def(item) or {}).name or row.gid, "+" .. tostring(data.gear[row.gid].l))
+				end
+				task.wait(.3)
+			end
+		end
+	end
+	return data
+end
+function GearBuild.refreshGemReserve(data)
+	apl.gearGemReserve=0
+	if not data or data.smithPending then return end
+	local meta=Modules.Meta
+	for _, row in ipairs(GearBuild.activeItems(data)) do
+		local item=data.gear[row.gid]
+		local lv=tonumber(item.l) or 0
+		local ok,cost
+		if lv<(tonumber(meta.GearMaxLevel) or 5) and isEnabled("Upgrade Gear") then
+			ok,cost=pcall(meta.UpgradeCost,item)
+		elseif lv<(tonumber(meta.GearBreakMax) or 10) and isEnabled("Limit Break Gear")
+			and (GearBuild.quality(item) or 0)>=.7 and GearBuild.spare(data,row.gid,item) then
+			ok,cost=pcall(meta.BreakCost,item)
+		end
+		if ok and tonumber(cost) and cost>0 then apl.gearGemReserve=cost; return end
+	end
+end
+local function autoGear(data)
+	if not Modules.Equip or not canManageGear() then return false end
+	apl.gearGemReserve=0
+	local expected = table.clone(data.team or {})
+	if #expected == 0 then return false end
+	local curData = activeGearData(expected)
+	if not curData then return false end
+	if curData.smithPending then
+		if not isEnabled("Reforge Gear") then return false end
+		curData = GearBuild.resolvePending(curData, expected)
+		if not curData then return false end
+	end
+	curData = syncGearForTeam(curData)
+	if not curData then return false end
+	if isEnabled("Upgrade Gear") or isEnabled("Limit Break Gear") then
+		curData = GearBuild.upgrade(curData, expected)
+		if not curData then return false end
+	end
+	if isEnabled("Reforge Gear") then
+		curData = GearBuild.reforge(curData, expected)
+		if not curData then return false end
+	end
+	GearBuild.refreshGemReserve(curData)
+	-- No auto-salvage, trading, or selling equipment. Only explicit safe Limit Break duplicates.
 	return true
 end
 
@@ -1617,6 +1942,143 @@ local function tryStory(data)
 	end
 	log("story start refused:", res and res.msg)
 	lossTimes.story = os.clock()
+	return false
+end
+
+-- Craft or replay only a known Story map with role-compatible gear missing
+-- from the current lineup. New Story and Raid still take priority.
+function GearBuild.farmPick(data)
+	local story, equip = Modules.Story, Modules.Equip
+	if not equip or type(equip.Order) ~= "table" or type(story.Diffs) ~= "table" then return nil end
+	local safe = {}
+	local power = teamPower(data)
+	for _, diff in ipairs(story.Diffs) do
+		local ok, open = pcall(story.DiffUnlocked, data, diff.id)
+		local okProg, prog = pcall(story.Prog, data, diff.id)
+		if ok and open and okProg and type(prog) == "table" then
+			for stage = 1, (tonumber(story.Count) or 0) do
+				if (tonumber(prog[stage]) or 0) > 0 then
+					local okStage, unlocked = pcall(story.Unlocked, prog, stage)
+					local okRec, rec = pcall(story.RecPower, stage, diff.id)
+					local st = type(story.Stages) == "table" and story.Stages[stage]
+					if okStage and unlocked and okRec and tonumber(rec) and rec > 0 and power >= rec*TIMINGS.StoryPowerMultiplier and st then
+						local okMap, map = pcall(story.GearMap, st.chapter)
+						if okMap and type(map)=="string" then
+							local old = safe[map]
+							if not old or (diff.id == old.diff and st.boss and not old.boss) then
+								safe[map] = {stage=stage, diff=diff.id, boss=st.boss==true, map=map}
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	local best, priority
+	-- While recovering from a raid loss, target the raid lineup's projected build,
+	-- even though the actual farming team stays on Infinite/Story.
+	if raidProgress.loss then
+		local found=targetRoster(data)
+		if readyRaid(found) then
+			local lineup=selectMetaTeam(data,true)
+			if #lineup==4 then
+				local simulation=setmetatable({team=lineup},{__index=data})
+				simulation.equip=GearBuild.plan(simulation,gearSlotsCount())
+				data=simulation
+			end
+		end
+	end
+	local owners = mapGearOwners(data)
+	for _, row in ipairs(GearBuild.order(data)) do
+		local role = row.hero.role
+		local worn, types = data.equip[row.uid] or {}, {}
+		local weak = math.huge
+		for slot=1,gearSlotsCount() do
+			local g = data.gear[worn[slot] or ""]
+			if g then types[g.t] = true end
+			weak = math.min(weak, GearBuild.score(g, role))
+		end
+		for _, key in ipairs(equip.Order) do
+			local def = GearBuild.def({t=key})
+			local pick = def and safe[def.map]
+			-- Farm stable map pieces, not event/boss-only or very rare lottery pieces.
+			if pick and tonumber(def.r) and def.r>=3 and def.r<=4 and not types[key]
+				and GearBuild.compatible({t=key}, role) then
+				local spare = false
+				for gid,g in pairs(data.gear) do
+					if type(g)=="table" and g.t==key and not owners[gid] then spare=true break end
+				end
+				if not spare then
+					local sample = {t=key,r=def.r,l=0,s={}}
+					local valid = true
+					for _, stat in ipairs(def.stats) do
+						local ok, lo, hi = pcall(equip.RollRange, key, stat)
+						if not ok or not tonumber(lo) or not tonumber(hi) then valid=false break end
+						sample.s[stat] = lo+(hi-lo)*.7
+					end
+					local score = valid and GearBuild.score(sample, role) or 0
+					if score > math.max(.01, weak*1.2) then
+						local benefit = (score-weak)/(1+weak)
+						local value = benefit * (row.hero.target and 1.5 or 1) * (role=="dps" and 1.2 or 1)
+						if not priority or value > priority then
+							priority = value
+							best = {key=key, name=def.name, uid=row.uid, role=role, stage=pick.stage, diff=pick.diff, map=pick.map}
+						end
+					end
+				end
+			end
+		end
+	end
+	if not best and isEnabled("Limit Break Gear") then
+		for _, row in ipairs(GearBuild.activeItems(data)) do
+			local item=data.gear[row.gid]
+			local def=GearBuild.def(item)
+			local pick=def and safe[def.map]
+			local lv=tonumber(item.l) or 0
+			if pick and def.r>=3 and def.r<=4 and lv >= (tonumber(Modules.Meta.GearMaxLevel) or 5)
+				and lv < math.min(10,tonumber(Modules.Meta.GearBreakMax) or 10)
+				and (GearBuild.quality(item) or 0)>=.7 and not GearBuild.spare(data,row.gid,item) then
+				best={key=item.t,name=def.name,uid=row.uid,role=row.hero.role,stage=pick.stage,diff=pick.diff,map=pick.map}
+				break
+			end
+		end
+	end
+	return best
+end
+function GearBuild.tryFarm(data)
+	if not isEnabled("Gear") or not isEnabled("Farm Gear") or not isEnabled("Story") or not canManageGear()
+		or type(data.gear)~="table" or type(data.equip)~="table" or data.smithPending
+		or isInLossBackoff("story") then return false end
+	if os.clock() < (gearState.nextFarmAt or 0) then return false end
+	if data.storyAuto == true or data.storyAuto == "repeat" then return false end
+	local okCap, cap = pcall(Modules.Meta.BagCap, data)
+	local count=0
+	for _ in pairs(data.gear) do count=count+1 end
+	if not okCap or not tonumber(cap) or count >= cap-2 then return false end
+	local pick = GearBuild.farmPick(data)
+	if not pick then gearState.nextFarmAt=os.clock()+60; return false end
+	-- Prefer guaranteed crafting using already-earned map fragments.
+	local okC, cost = pcall(Modules.Meta.CraftCostOf, pick.key)
+	local okM, reached = pcall(Modules.Meta.MapReached, data, pick.map)
+	local okF, frags = pcall(Modules.Meta.Frags, data, pick.map)
+	if okC and type(cost)=="table" and cost.map==pick.map and tonumber(cost.frags)
+		and okM and reached and okF and tonumber(frags) and frags >= cost.frags then
+		local res=invokeRemote("Gear","craft",pick.key)
+		if res and res.ok then
+			log("crafted build gear",pick.name,pick.role)
+			gearState.lastTeam=nil
+			gearState.nextFarmAt=os.clock()+60
+			return true
+		end
+	end
+	-- At most one targeted replay per interval; never repeat the next story stage automatically.
+	local res=invokeRemote("Story","start",pick.stage,pick.diff)
+	gearState.nextFarmAt=os.clock()+math.max(600,tonumber(config.GearFarmInterval) or 600)
+	if res and res.ok then
+		log("farm build gear",pick.name,"stage",pick.stage,"difficulty",pick.diff)
+		setMode("story",20)
+		return true
+	end
 	return false
 end
 
@@ -1777,6 +2239,7 @@ local function runModes(data)
 		if not cur then return end
 	end
 	if isEnabled("Story") and tryStory(cur) then return end
+	if GearBuild.tryFarm(cur) then return end
 	if raidProgress.loss then return end
 	if isEnabled("World Boss") and tryWorldBoss() then return end
 	if isEnabled("Boss Rush") and tryBossRush(cur) then return end
