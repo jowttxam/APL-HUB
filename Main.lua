@@ -5,8 +5,7 @@
 -- Visual startup diagnostics. Test only in a project you own or are authorized to test.
 local fatalReport
 local function main()
-local statusGui, statusText, detailText, stopButton
-local recent = {}
+local statusGui, statusText, goalTitle, goalText, teamText, metricsText, stopButton
 local running = true
 local stopCurrent
 
@@ -21,12 +20,8 @@ local function report(kind, ...)
 	else
 		print("[APL] " .. message)
 	end
-	table.insert(recent, kind .. ": " .. message)
-	if #recent > 5 then table.remove(recent, 1) end
 	if statusText then
 		statusText.Text = kind .. " | " .. message
-		statusText.TextColor3 = kind == "ERROR" and Color3.fromRGB(255, 150, 150) or Color3.fromRGB(147, 235, 198)
-		detailText.Text = table.concat(recent, "\n")
 	end
 end
 
@@ -54,52 +49,150 @@ statusGui.ResetOnSpawn = false
 statusGui.DisplayOrder = 25
 statusGui.Parent = playerGui
 
+local WHITE = Color3.fromRGB(245, 245, 245)
+local BLACK = Color3.fromRGB(15, 15, 15)
+local GREY = Color3.fromRGB(155, 155, 155)
+local EDGE = Color3.fromRGB(65, 65, 65)
 local panel = Instance.new("Frame")
 panel.AnchorPoint = Vector2.new(0.5, 0)
 panel.Position = UDim2.new(0.5, 0, 0, 12)
-panel.Size = UDim2.new(0.92, 0, 0, 250)
-panel.BackgroundColor3 = Color3.fromRGB(20, 27, 40)
-panel.BorderSizePixel = 0
+panel.Size = UDim2.new(0.90, 0, 0, 260)
+panel.BackgroundColor3 = BLACK
+panel.BorderSizePixel = 1
+panel.BorderColor3 = WHITE
 panel.Parent = statusGui
 local limit = Instance.new("UISizeConstraint")
-limit.MaxSize = Vector2.new(550, 250)
+limit.MaxSize = Vector2.new(430, 260)
 limit.Parent = panel
-local round = Instance.new("UICorner")
-round.CornerRadius = UDim.new(0, 12)
-round.Parent = panel
 
-local function label(y, h, size)
+local stripe = Instance.new("Frame")
+stripe.Size = UDim2.new(1, 0, 0, 3)
+stripe.BackgroundColor3 = WHITE
+stripe.BorderSizePixel = 0
+stripe.Parent = panel
+
+local header = Instance.new("Frame")
+header.Position = UDim2.new(0, 0, 0, 3)
+header.Size = UDim2.new(1, 0, 0, 38)
+header.BackgroundTransparency = 1
+header.Active = true
+header.Parent = panel
+
+local content = Instance.new("Frame")
+content.Position = UDim2.new(0, 0, 0, 41)
+content.Size = UDim2.new(1, 0, 0, 219)
+content.BackgroundTransparency = 1
+content.Parent = panel
+
+local function makeLabel(parent, x, y, h, size, color)
 	local t = Instance.new("TextLabel")
-	t.Position = UDim2.new(0, 12, 0, y)
-	t.Size = UDim2.new(1, -24, 0, h)
+	t.Position = UDim2.new(0, x, 0, y)
+	t.Size = UDim2.new(1, -x * 2, 0, h)
 	t.BackgroundTransparency = 1
 	t.TextWrapped = true
 	t.TextXAlignment = Enum.TextXAlignment.Left
-	t.TextYAlignment = Enum.TextYAlignment.Top
-	t.TextColor3 = Color3.fromRGB(232, 238, 249)
+	t.TextYAlignment = Enum.TextYAlignment.Center
+	t.TextColor3 = color or WHITE
 	t.Font = Enum.Font.Gotham
 	t.TextSize = size
-	t.Parent = panel
+	t.Parent = parent
 	return t
 end
-local title = label(10, 26, 20)
-title.Text = "APL | Status & diagnostics"
-statusText = label(42, 54, 16)
-detailText = label(102, 104, 13)
+local title = makeLabel(header, 12, 0, 38, 17)
+title.Size = UDim2.new(1, -64, 0, 38)
+title.Font = Enum.Font.GothamBold
+title.Text = "APL   /   META"
+title.Active = true
 
-stopButton = Instance.new("TextButton")
-stopButton.Position = UDim2.new(1, -100, 1, -38)
-stopButton.Size = UDim2.new(0, 88, 0, 28)
-stopButton.BackgroundColor3 = Color3.fromRGB(156, 56, 68)
-stopButton.TextColor3 = Color3.new(1, 1, 1)
-stopButton.Text = "STOP"
-stopButton.TextSize = 14
-stopButton.Font = Enum.Font.GothamBold
-stopButton.Parent = panel
+local function makeButton(parent, text, position, size)
+	local b = Instance.new("TextButton")
+	b.Position = position
+	b.Size = size
+	b.BackgroundColor3 = WHITE
+	b.BorderSizePixel = 0
+	b.Text = text
+	b.TextColor3 = BLACK
+	b.Font = Enum.Font.GothamBold
+	b.TextSize = 13
+	b.Parent = parent
+	return b
+end
+
+local toggleButton = makeButton(header, "-", UDim2.new(1, -40, 0, 6), UDim2.new(0, 30, 0, 26))
+local collapsed = false
+toggleButton.Activated:Connect(function()
+	collapsed = not collapsed
+	content.Visible = not collapsed
+	panel.Size = UDim2.new(0.90, 0, 0, collapsed and 41 or 260)
+	toggleButton.Text = collapsed and "+" or "-"
+end)
+
+local divider = Instance.new("Frame")
+divider.Size = UDim2.new(1, 0, 0, 1)
+divider.BackgroundColor3 = EDGE
+divider.BorderSizePixel = 0
+divider.Parent = content
+
+statusText = makeLabel(content, 12, 5, 32, 12, GREY)
+statusText.Text = "Loading..."
+local goalBox = Instance.new("Frame")
+goalBox.Position = UDim2.new(0, 12, 0, 41)
+goalBox.Size = UDim2.new(1, -24, 0, 77)
+goalBox.BackgroundColor3 = Color3.fromRGB(24, 24, 24)
+goalBox.BorderSizePixel = 1
+goalBox.BorderColor3 = WHITE
+goalBox.Parent = content
+goalTitle = makeLabel(goalBox, 10, 3, 20, 12, GREY)
+goalTitle.Font = Enum.Font.GothamBold
+goalTitle.Text = "NEXT GOAL"
+goalText = makeLabel(goalBox, 10, 24, 49, 14)
+goalText.Text = "Waiting for roster..."
+goalText.Font = Enum.Font.GothamBold
+teamText = makeLabel(content, 12, 122, 50, 12, WHITE)
+teamText.Text = "TEAM  /  Loading..."
+metricsText = makeLabel(content, 12, 177, 30, 12, GREY)
+metricsText.Size = UDim2.new(1, -96, 0, 30)
+metricsText.Text = "Gems  -   |   Power  -"
+
+stopButton = makeButton(content, "STOP", UDim2.new(1, -72, 0, 180), UDim2.new(0, 60, 0, 28))
 stopButton.Activated:Connect(function()
 	running = false
 	if stopCurrent then stopCurrent() end
 	report("STOPPED", "Stopped by user")
+end)
+
+-- Drag by the title bar using mouse or touch; the collapse button is separate.
+local inputService = game:GetService("UserInputService")
+local dragOrigin, dragPosition, dragTouch
+local function beginDrag(input)
+	if input.UserInputType == Enum.UserInputType.MouseButton1
+		or input.UserInputType == Enum.UserInputType.Touch then
+		dragOrigin = input.Position
+		dragPosition = panel.Position
+		dragTouch = input
+	end
+end
+header.InputBegan:Connect(beginDrag)
+title.InputBegan:Connect(beginDrag)
+local dragConnection = inputService.InputChanged:Connect(function(input)
+	if not dragOrigin or not dragTouch then return end
+	if (dragTouch.UserInputType == Enum.UserInputType.MouseButton1
+		and input.UserInputType == Enum.UserInputType.MouseMovement)
+		or (dragTouch.UserInputType == Enum.UserInputType.Touch and input == dragTouch) then
+		local delta = input.Position - dragOrigin
+		panel.Position = UDim2.new(dragPosition.X.Scale, dragPosition.X.Offset + delta.X,
+			dragPosition.Y.Scale, dragPosition.Y.Offset + delta.Y)
+	end
+end)
+local releaseConnection = inputService.InputEnded:Connect(function(input)
+	if input == dragTouch or (dragTouch and dragTouch.UserInputType == Enum.UserInputType.MouseButton1
+		and input.UserInputType == Enum.UserInputType.MouseButton1) then
+		dragOrigin, dragPosition, dragTouch = nil, nil, nil
+	end
+end)
+statusGui.Destroying:Connect(function()
+	dragConnection:Disconnect()
+	releaseConnection:Disconnect()
 end)
 
 report("START", "GUI ready")
@@ -720,43 +813,166 @@ local function upgradeHeroes(data)
 	end
 end
 
-local function applyBestTeam(data)
-	local heroes = {}
+-- Meta priorities normalized from the late-December 2026 team/tier references.
+-- A tier is a recommendation, not a guarantee of the strongest actual team.
+local META_RANK = {
+	["Masked Sovereign"] = 4, ["Soul King"] = 4, ["Contract Queen"] = 4,
+	["Stitched Scythemaster"] = 4, ["Number One Hero"] = 4, ["Final Moon Fang"] = 4,
+	["Crimson Lioness"] = 4, ["Thousand Blades Knight"] = 4, ["Guardian Overseer"] = 4,
+	["Sawtooth Warhound"] = 4, ["Absolute Despair"] = 4,
+	["Chief of the Science Village"] = 3, ["Chief of the Kingdom of Science"] = 3,
+	["Krampus, Winter Puppeteer"] = 3, ["Pale Storm Lancer"] = 3,
+	["Dragonfire Demon"] = 3, ["Wrath Shield Guardian"] = 3, ["Wrath Shield Hero"] = 3,
+	["Requiem Gangstar"] = 3, ["Lord of Curses"] = 3,
+	["Golden Gangstar"] = 2, ["Silver Princess"] = 2, ["Stone World Scientist"] = 2,
+	["Phantom Knight"] = 3, ["Pure-White Devil"] = 3, ["Sawtooth Hound"] = 3,
+	["Krampus"] = 2, ["Shield Guardian"] = 2, ["Shield Hero"] = 2,
+	["Dragonfire Brawler"] = 2, ["Cursed King"] = 2, ["Devil's Footprints"] = 3,
+	["Tempest Slime"] = 3, ["Pale Lancer"] = 2,
+}
+
+local function metaHero(data, uid)
+	local base = Modules.Defs.Chars and Modules.Defs.Chars[uid]
+	local evolved = data.evo and data.evo[uid] == true
+	local ok, form = pcall(Modules.Defs.Form, uid, evolved)
+	local okBase, baseForm = pcall(Modules.Defs.Form, uid, false)
+	local displayName = ok and type(form) == "table" and form.name or nil
+	local baseName = okBase and type(baseForm) == "table" and baseForm.name or nil
+	baseName = baseName or (base and base.name) or tostring(uid)
+	displayName = displayName or baseName
+	local roleOk, role = pcall(Modules.Defs.Role, uid)
+	role = roleOk and role or (base and (base.role or base.class))
+	if role == "balanced" or role == "fighter" or role == "ranged" then role = "dps" end
+	local p = heroPower(data, uid)
+	return {k = uid, p = math.max(0, p), name = displayName, base = baseName,
+		role = role, evolved = evolved, rank = META_RANK[displayName] or META_RANK[baseName] or 1}
+end
+
+local function getMetaRoster(data)
+	local roster = {}
+	local maxima = {}
+	local topPower = 1
 	for uid in pairs(data.owned or {}) do
-		table.insert(heroes, {
-			k = uid,
-			p = heroPower(data, uid),
-		})
+		local hero = metaHero(data, uid)
+		table.insert(roster, hero)
+		local role = hero.role or "other"
+		maxima[role] = math.max(maxima[role] or 1, hero.p)
+		topPower = math.max(topPower, hero.p)
 	end
-	table.sort(heroes, function(a, b)
-		return a.p > b.p
-	end)
+	for _, hero in ipairs(roster) do
+		hero.score = 0.55 * hero.p / (maxima[hero.role or "other"] or topPower)
+			+ 0.45 * hero.rank / 4
+		hero.fallback = 0.65 * hero.p / topPower + 0.35 * hero.rank / 4
+	end
+	return roster
+end
 
-	local teamSize = math.max(1, math.floor(tonumber(Modules.Defs.TeamSize) or 4))
-	local bestTeam = {}
-	local curSet = {}
-	for i = 1, math.min(teamSize, #heroes) do
-		bestTeam[i] = heroes[i].k
+local function selectMetaTeam(roster, size)
+	local desired = {}
+	if size == 1 then desired = {"dps"}
+	elseif size == 2 then desired = {"dps", "support"}
+	else
+		desired[1] = "tank"
+		for i = 2, size - 1 do desired[i] = "dps" end
+		desired[size] = "support"
 	end
-	for _, uid in ipairs(data.team or {}) do
-		curSet[uid] = true
+	local chosen, used = {}, {}
+	local function matches(hero, role)
+		return hero.role == role or (role == "support" and hero.role == "healer")
 	end
-
-	if #bestTeam ~= 0 then
-		local same = (#bestTeam == #(data.team or {}))
-		if same then
-			for _, uid in ipairs(bestTeam) do
-				if not curSet[uid] then
-					same = false
-					break
+	local function pick(slot, role)
+		local best, bestScore
+		for _, hero in ipairs(roster) do
+			if not used[hero.k] and (not role or matches(hero, role)) then
+				local score = role and hero.score or hero.fallback
+				if role == "support" and hero.role == "support" then score = score + 0.08 end
+				if not best or score > bestScore or (score == bestScore and tostring(hero.k) < tostring(best.k)) then
+					best, bestScore = hero, score
 				end
 			end
 		end
-		if same then
-			return
+		if best then
+			chosen[slot], used[best.k] = best.k, true
 		end
+	end
+	-- Reserve a support and tank before filling damage and missing roles.
+	for slot = 1, size do pick(slot, desired[slot]) end
+	for slot = 1, size do if not chosen[slot] then pick(slot, nil) end end
+	local result = {}
+	for i = 1, size do if chosen[i] then table.insert(result, chosen[i]) end end
+	return result
+end
+
+local function nextMetaGoal(roster)
+	local support, tank, damage = nil, nil, {}
+	local names = {}
+	for _, h in ipairs(roster) do
+		names[h.base], names[h.name] = h, h
+		if h.role == "support" and (not support or h.rank > support.rank) then support = h end
+		if h.role == "tank" and (not tank or h.rank > tank.rank) then tank = h end
+		if h.role == "dps" and h.rank >= 2 then table.insert(damage, h) end
+	end
+	local scientist = names["Stone World Scientist"]
+	if not support or support.rank < 2 then
+		return "EARLY  /  SUPPORT", "Obtain Stone World Scientist / support slot"
+	end
+	if not tank or tank.rank < 2 then
+		return "EARLY  /  TANK", "Obtain Shield Guardian or a stronger tank"
+	end
+	if #damage < 1 then
+		return "EARLY  /  DPS", "Obtain Cursed King or a stronger DPS"
+	end
+	if #damage < 2 then
+		return "EARLY  /  DPS", "Build a second DPS / Dragonfire Brawler / Devil's Footprints"
+	end
+	if scientist and not scientist.evolved and support.rank < 4 then
+		return "MID  /  AWAKEN", "Level and awaken Stone World Scientist"
+	end
+	if tank and tank.rank < 4 then
+		return "MID  /  TANK", "Develop Guardian Overseer or Thousand Blades Knight"
+	end
+	if not names["Masked Sovereign"] and not names["Soul King"] then
+		return "LATE  /  DPS", "Target Masked Sovereign or Soul King when available"
+	end
+	if not names["Contract Queen"] then
+		return "LATE  /  SUPPORT", "Future target: Contract Queen / trade disabled"
+	end
+	if not names["Masked Sovereign"] or not names["Soul King"] then
+		return "LATE  /  DPS", "Complete the second premium DPS slot"
+	end
+	return "ENDGAME  /  TEAM", "Improve levels, stars, gear and battle performance"
+end
+
+local function refreshMetaPanel(data)
+	local roster = getMetaRoster(data)
+	local phase, goal = nextMetaGoal(roster)
+	goalTitle.Text = "NEXT GOAL  |  " .. phase
+	goalText.Text = goal
+	local byId = {}
+	for _, hero in ipairs(roster) do byId[hero.k] = hero end
+	local names = {}
+	for _, uid in ipairs(data.team or {}) do
+		table.insert(names, byId[uid] and byId[uid].name or tostring(uid))
+	end
+	teamText.Text = "TEAM  /  " .. (#names > 0 and table.concat(names, "  /  ") or "Not equipped")
+	metricsText.Text = "Gem " .. tostring(data.gems or 0) .. "  |  Power " .. tostring(math.floor(teamPower(data)))
+end
+
+local function applyBestTeam(data)
+	local roster = getMetaRoster(data)
+	local teamSize = math.max(1, math.floor(tonumber(Modules.Defs.TeamSize) or 4))
+	local bestTeam = selectMetaTeam(roster, teamSize)
+	if #bestTeam == 0 then return end
+	local current = data.team or {}
+	local same = #bestTeam == #current
+	if same then
+		for i, uid in ipairs(bestTeam) do
+			if current[i] ~= uid then same = false break end
+		end
+	end
+	if not same then
 		fireRemote("SetTeam", bestTeam)
-		log("team ->", table.concat(bestTeam, ", "))
+		log("Meta team selected")
 	end
 end
 
@@ -1126,6 +1342,9 @@ while apl.alive do
 		end
 		if cooldownReady("modes", TIMINGS.ModeEvery) then
 			runChecked("runModes", runModes, getData() or data)
+		end
+		if cooldownReady("metaPanel", 10) then
+			runChecked("refreshMetaPanel", refreshMetaPanel, getData() or data)
 		end
 		if cooldownReady("status", TIMINGS.StatusEvery) then
 			local statusData = getData() or data
