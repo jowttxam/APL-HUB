@@ -228,7 +228,7 @@ local modulePaths = {
 	Defs = {"Shared", "Defs"},
 	Meta = {"Shared", "Meta"},
 	Balance = {"Shared", "Balance"},
-	Banner = {"Client", "BannerUI"},
+	Banner = {"Client", "Screens", "BannerUI"},
 	Story = {"Shared", "Story"},
 	Raid = {"Shared", "Raid"},
 	Rush = {"Shared", "BossRush"},
@@ -250,8 +250,10 @@ end
 for label, path in pairs(modulePaths) do
 	if not running then return end
 	report("CHECK", "Loading " .. label)
-	local folder = ReplicatedStorage:FindFirstChild(path[1])
-	local module = folder and folder:FindFirstChild(path[2])
+	local module = ReplicatedStorage
+	for _, part in ipairs(path) do
+		module = module and module:FindFirstChild(part)
+	end
 	if not module or not module:IsA("ModuleScript") then
 		local pathName = "ReplicatedStorage." .. table.concat(path, ".")
 		unavailable(label, "Missing module: " .. pathName)
