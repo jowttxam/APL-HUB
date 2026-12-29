@@ -314,7 +314,8 @@ local DEFAULT_CONFIG = {
 	GemReserve = 0,
 	SalvageGear = "Common",
 	SellSparePets = true,
-	Codes = {},
+	-- Active codes reported by Dexerto / GAMES.GG on 2026-12-27.
+	Codes = {"MASKSANDREAPERS", "MERRYCHRISTMAS", "PIXELMAS", "CONTRACTQUEEN"},
 }
 
 local TIMINGS = {
@@ -744,6 +745,7 @@ local function syncSettings(data)
 	end
 end
 
+local claimedMilestones = {}
 local function claimRewards(data)
 	if data.daily and data.daily.claimed == false then
 		local res = invokeRemote("Claim", "daily")
@@ -777,33 +779,70 @@ local function claimRewards(data)
 		end
 	end
 
-	for _, milestone in ipairs(Modules.Meta.Milestones or {}) do
-		if not (data.ms and data.ms[milestone.id]) then
-			local ok, prog = pcall(Modules.Meta.MilestoneProgress, data, milestone)
-			local num = ok and tonumber(prog)
-			if num then
-				local goal = milestone.goal or math.huge
-				if num >= goal then
-					local res = invokeRemote("Claim", "milestone", milestone.id)
-					if res and res.ok then
-						log("milestone", milestone.id)
+	-- The game's achievement and fighter-index reward buttons both use
+	-- Claim("milestone", id). Use current progress, not static reward thresholds.
+	data = getData() or data
+	local meta = Modules.Meta
+	local seen = {}
+	for _, list in ipairs({meta.Achievements or {}, meta.IndexRewards or {}, meta.Milestones or {}}) do
+		for _, milestone in pairs(list) do
+			if not apl.alive then return end
+			local id = milestone.id
+			if id and not seen[id] then
+				seen[id] = true
+				if not claimedMilestones[id] and not (data.ms and data.ms[id]) then
+					local ok, prog = pcall(meta.MilestoneProgress, data, milestone)
+					local goal = tonumber(milestone.goal)
+					local progress = ok and tonumber(prog)
+					if progress and goal and progress >= goal then
+						local res = invokeRemote("Claim", "milestone", id)
+						if res and res.ok then
+							claimedMilestones[id] = true
+							log(milestone.sec == "index" and "index reward" or "achievement", milestone.text or id)
+						end
+						task.wait(0.3)
+						data = getData() or data
 					end
-					task.wait(0.3)
 				end
 			end
 		end
 	end
 end
 
-local redeemedCodes = {}
-local function redeemCodes()
-	for _, code in ipairs(config.Codes or {}) do
-		if type(code) == "string" and code ~= "" and not redeemedCodes[code] then
-			redeemedCodes[code] = true
-			local res = invokeRemote("Code", code)
-			local status = (res and res.ok) and "OK" or tostring(res and res.msg)
-			log("code", code, status)
-			task.wait(1)
+-- Only confirmed redemptions (or an explicit terminal response) are completed.
+-- Unknown errors and level requirements are retried without blocking farming.
+local codeStates = {}
+local codeMinLevel = {MERRYCHRISTMAS = 25, PIXELMAS = 25, CONTRACTQUEEN = 25}
+local function redeemCodes(data)
+	if type(config.Codes) ~= "table" then return end
+	local level = tonumber(data.level) or 1
+	for _, entry in ipairs(config.Codes) do
+		if not apl.alive then return end
+		if type(entry) == "string" then
+			local code = entry:match("^%s*(.-)%s*$")
+			local minimum = codeMinLevel[code] or 1
+			local state = codeStates[code]
+			local now = os.clock()
+			-- MASKSANDREAPERS has conflicting published level requirements;
+			-- try it early, and retry at level 25 if the first attempt failed.
+			local reachedLevel = state and state.level < 25 and level >= 25
+			if code ~= "" and level >= minimum and
+				(not state or (not state.done and (now >= state.retryAt or reachedLevel))) then
+				local res = invokeRemote("Code", code)
+				local message = tostring(res and res.msg or "")
+				local lower = message:lower()
+				local alreadyUsed = lower:find("already", 1, true) and
+					(lower:find("redeem", 1, true) or lower:find("used", 1, true) or lower:find("claim", 1, true))
+				local expired = lower:find("expired", 1, true) ~= nil
+				local success = res and res.ok == true
+				codeStates[code] = {
+					done = success or alreadyUsed ~= nil or expired,
+					retryAt = now + 600,
+					level = level,
+				}
+				log("code", code, success and "OK" or (message ~= "" and message or "retry later"))
+				task.wait(1)
+			end
 		end
 	end
 end
@@ -1735,8 +1774,6 @@ end
 -- Executor-only anti-idle, identity elevation and teleport persistence removed.
 
 log("started  (team power " .. tostring(teamPower(getData() or {})) .. ")")
-runChecked("redeemCodes", redeemCodes)
-
 while apl.alive do
 	local data = getData()
 	if data then
@@ -1746,6 +1783,9 @@ while apl.alive do
 		end
 		if isEnabled("Claim Rewards") and cooldownReady("claim", 120) then
 			runChecked("claimRewards", claimRewards, getData() or data)
+		end
+		if cooldownReady("codes", 60) then
+			runChecked("redeemCodes", redeemCodes, getData() or data)
 		end
 		if not raidProgress.active and isEnabled("Upgrade Heroes") and cooldownReady("heroes", 30) then
 			runChecked("upgradeHeroes", upgradeHeroes, getData() or data)
