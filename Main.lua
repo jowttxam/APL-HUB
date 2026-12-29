@@ -234,6 +234,7 @@ local TIMINGS = {
 	TeamEvery = 60,
 	ModeEvery = 15,
 	PowerMargin = 1,
+	StoryPowerMultiplier = 2,
 	LossBackoff = 600,
 	AntiAfkEvery = 90,
 	StatusEvery = 60,
@@ -476,6 +477,7 @@ local modeState = {
 }
 
 local lossTimes = {}
+local storyNeedsLeave = false
 -- Current-session progression, accessible through APL.raidProgress for inspection.
 local raidProgress = { nextDiff = 1, active = nil, loss = nil, complete = false }
 apl.raidProgress = raidProgress
@@ -539,6 +541,9 @@ local function onBattleEvent(event, payload)
 				log("story stage", payload.stage, "cleared +" .. tostring(payload.gems) .. " gems")
 			end
 		end
+		-- Exit the result screen before selecting another eligible stage.
+		storyNeedsLeave = true
+		modeState.expire = os.clock() + 5
 	elseif event == "rushend" then
 		if type(payload) == "table" then
 			if payload.result ~= "win" then
@@ -642,8 +647,9 @@ local function syncSettings(data)
 	if data.opts and data.opts.skipSummon ~= true then
 		fireRemote("Setting", "opt", { "skipSummon", true })
 	end
-	if isEnabled("Story") and data.storyAuto ~= true then
-		fireRemote("Setting", "storyAuto", true)
+	-- Built-in Story auto-next/repeat would bypass the per-stage power check.
+	if isEnabled("Story") and (data.storyAuto == true or data.storyAuto == "repeat") then
+		fireRemote("Setting", "storyAuto", false)
 	end
 	if isEnabled("Boss Rush") and data.opts and data.opts.rushAuto ~= true then
 		fireRemote("Setting", "opt", { "rushAuto", true })
@@ -1297,25 +1303,37 @@ local function tryWorldBoss()
 end
 
 local function nextStoryStage(data)
-	local pick = nil
+	local power = teamPower(data)
 	for _, diff in ipairs(Modules.Story.Diffs or {}) do
 		local okDiff, diffUnlocked = pcall(Modules.Story.DiffUnlocked, data, diff.id)
-		local prog = data[diff.key]
-		if okDiff and diffUnlocked and type(prog) == "table" then
+		-- Prog preserves the game's world/chapter unlock metadata.
+		local okProg, prog = pcall(Modules.Story.Prog, data, diff.id)
+		if okDiff and diffUnlocked and okProg and type(prog) == "table" then
 			for stage = 1, (Modules.Story.Count or 0) do
 				local okStage, stageUnlocked = pcall(Modules.Story.Unlocked, prog, stage)
 				if okStage and stageUnlocked and (tonumber(prog[stage]) or 0) == 0 then
-					pick = { stage = stage, diff = diff.id }
+					local okRec, recommended = pcall(Modules.Story.RecPower, stage, diff.id)
+					recommended = okRec and tonumber(recommended) or nil
+					-- Never start when the recommendation is unknown, zero, or invalid.
+					if recommended and recommended > 0 and recommended < math.huge
+						and power >= recommended * TIMINGS.StoryPowerMultiplier then
+						return { stage = stage, diff = diff.id, recommended = recommended }
+					end
 					break
 				end
 			end
 		end
 	end
-	return pick
+	return nil
 end
 
 local function tryStory(data)
 	if isInLossBackoff("story") then
+		return false
+	end
+	-- Wait for the server to acknowledge that automatic Story chaining is off.
+	if data.storyAuto == true or data.storyAuto == "repeat" then
+		fireRemote("Setting", "storyAuto", false)
 		return false
 	end
 	local pick = nextStoryStage(data)
@@ -1445,7 +1463,18 @@ local function runModes(data)
 		raidProgress.active = nil
 		raidProgress.needsLeave = true
 	end
+	if storyNeedsLeave and modeState.cur == "infinite" then
+		storyNeedsLeave = false
+	end
 	if not isIdle() then return end
+	if storyNeedsLeave then
+		local res = invokeRemote("Story", "leave")
+		if not (res and res.ok) then return end
+		storyNeedsLeave = false
+		modeState.cur = "infinite"
+		task.wait(1)
+		data = getData() or data
+	end
 	if raidProgress.needsLeave then
 		invokeRemote("Raid", "leave")
 		raidProgress.needsLeave = false
