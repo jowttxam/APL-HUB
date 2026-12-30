@@ -751,6 +751,13 @@ local function syncSettings(data)
 	if data.opts and data.opts.skipSummon ~= true then
 		fireRemote("Setting", "opt", { "skipSummon", true })
 	end
+	-- Low-visual-load settings from the in-game Settings UI.
+	-- FX uses enum 1 for OFF, unlike the boolean damage numbers and flashes.
+	if type(data.opts) == "table" then
+		if data.opts.nums ~= false then fireRemote("Setting", "opt", { "nums", false }) end
+		if data.opts.fx ~= 1 then fireRemote("Setting", "opt", { "fx", 1 }) end
+		if data.opts.flash ~= false then fireRemote("Setting", "opt", { "flash", false }) end
+	end
 	-- Built-in Story auto-next/repeat would bypass the per-stage power check.
 	if isEnabled("Story") and (data.storyAuto == true or data.storyAuto == "repeat") then
 		fireRemote("Setting", "storyAuto", false)
