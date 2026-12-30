@@ -1317,60 +1317,108 @@ task.spawn(function()
 	end
 end)
 
--- Role-aware item profiles. Live item stats/roll ranges come from Shared.Equip.
--- Wiki recommendations are small preference/role hints, never a substitute for actual stats.
+
+-- Strict, ordered hero loadouts. Sources (Update 4.0, checked 2026-12-30):
+-- https://loadset.net/games/anime-pixel-legends/heroes/<hero-slug>
+-- https://animepixel.wiki/heroes/<hero-slug> and https://animepixel.wiki/gear
+-- Item IDs checked against the provided Shared.Equip catalog. In particular:
+-- eq_se_brooch = Black Widow Brooch (guide: Arachne Spider Brooch)
+-- eq_bl_lanza = Stormbolt Lance (guide: Lanza del Relampago)
+-- eq_rd_gun/maw/heart = Arsenal Horror Rifle/Maw/Heart (guide: Gun Devil gear)
+-- Higher stages and earlier rows are preferred ONLY when the full pair exists.
+-- For incomplete collections use an explicitly listed lower pair, or one listed
+-- piece when no pair exists. Never compare unrelated items using raw power.
 local GearBuild = {
-	weights = {
-		dps = { atk=.08, crit=9, critDmg=5, spd=10, sp=7, en=4, ls=2 },
-		tank = { hp=.008, dr=18, dodge=14, ls=4 },
-		healer = { heal=20, en=12, spd=12, hp=.004, dr=4, dodge=3 },
-		support = { en=18, spd=13, hp=.004, dr=4, dodge=3, heal=4 },
-	},
-	hints = {},
+ weights = {
+  dps = { atk=.08, crit=9, critDmg=5, spd=10, sp=7, en=4, ls=2 },
+  tank = { hp=.008, dr=18, dodge=14, ls=4 },
+  healer = { heal=20, en=12, spd=12, hp=.004, dr=4, dodge=3 },
+  support = { en=18, spd=13, hp=.004, dr=4, dodge=3, heal=4 },
+ },
+ -- Numbers match TARGETS, including the base forms of every hero.
+ profiles = {
+  [1] = { -- Wrath Shield Hero
+   late={{"eq_sb_mantle","eq_wb_carapace"},{"eq_sb_mantle","eq_rd_ribs"}},
+   mid={{"eq_ds_mantle","eq_bl_helm"},{"eq_rd_heart","eq_rd_ribs"},{"eq_ed_crown","eq_rd_ribs"},{"eq_s2_hat","eq_gb_cloak"}},
+   early={{"eq_bl_helm","eq_rd_ribs"},{"eq_bl_helm","eq_nr_gourd"},{"eq_bl_helm","eq_ds_ward"},{"eq_gl_shroud","eq_ds_ward"}},
+  },
+  [2] = { -- Twin Wolf Lord
+   late={{"eq_tw_scythe","eq_gl_staff"}},
+   mid={{"eq_rd_cannon","eq_rd_gun"},{"eq_ff_core","eq_bl_lanza"},{"eq_ff_core","eq_db_core"},{"eq_bl_lanza","eq_cm_mantle"}},
+   early={{"eq_rd_cannon","eq_db_bracer"},{"eq_db_bracer","eq_op_yoru"},{"eq_sl_staff","eq_se_brooch"}},
+  },
+  [3] = { -- Requiem Gangstar
+   late={{"eq_sb_mantle","eq_sb_throne"},{"eq_sl_crown","eq_sb_throne"},{"eq_sb_throne","eq_rd_heart"}},
+   mid={{"eq_sl_crown","eq_rd_heart"},{"eq_rd_heart","eq_sl_staff"},{"eq_tw_pendant","eq_rd_heart"},{"eq_tw_pendant","eq_sl_crown"}},
+   early={{"eq_sb_beads","eq_ds_ward"},{"eq_sl_staff","eq_se_brooch"},{"eq_sl_staff","eq_cm_chain"}},
+  },
+  [4] = { -- King of Curses: basic-hit boss build
+   late={{"eq_tw_scythe","eq_gl_staff"},{"eq_c2_staff","eq_rd_maw"},{"eq_n2_scythe","eq_s2_bat"}},
+   mid={{"eq_rd_cannon","eq_rd_gun"},{"eq_ff_core","eq_bl_lanza"},{"eq_ff_core","eq_db_core"}},
+   early={{"eq_rd_cannon","eq_db_bracer"},{"eq_db_bracer","eq_op_yoru"},{"eq_nr_bow","eq_sl_axe"},{"eq_op_magma","eq_op_yoru"}},
+  },
+  [5] = { -- Demon Lord of the Tempest
+   late={{"eq_tw_scythe","eq_gl_staff"},{"eq_rd_gun","eq_rd_maw"}},
+   mid={{"eq_rd_cannon","eq_rd_gun"},{"eq_tw_bow","eq_op_yoru"},{"eq_ff_core","eq_bl_lanza"},{"eq_ff_core","eq_db_core"},{"eq_bl_lanza","eq_cm_mantle"}},
+   early={{"eq_rd_cannon","eq_db_bracer"},{"eq_db_bracer","eq_op_yoru"}},
+  },
+  [6] = { -- Conqueror of Flames: use the Burn synergy from the hero guide.
+   late={{"eq_tw_scythe","eq_gl_staff"},{"eq_tw_bow","eq_gl_staff"}},
+   mid={{"eq_rd_cannon","eq_rd_gun"},{"eq_ff_core","eq_bl_lanza"},{"eq_ff_core","eq_db_core"}},
+   early={{"eq_rd_cannon","eq_db_bracer"},{"eq_db_bracer","eq_op_yoru"}},
+  },
+  [7] = { -- Bankai / Unbound Captain
+   late={{"eq_sb_mantle","eq_sb_throne"},{"eq_sl_crown","eq_sb_throne"}},
+   mid={{"eq_sl_crown","eq_rd_heart"},{"eq_rd_heart","eq_sl_staff"},{"eq_tw_pendant","eq_rd_heart"},{"eq_tw_pendant","eq_sl_crown"}},
+   early={{"eq_sb_beads","eq_cm_chain"},{"eq_sl_staff","eq_se_brooch"},{"eq_sl_staff","eq_cm_chain"}},
+  },
+  [8] = { -- Chief of the Kingdom of Science
+   late={{"eq_sb_mantle","eq_sb_throne"},{"eq_sl_crown","eq_sb_throne"}},
+   mid={{"eq_sl_crown","eq_rd_heart"},{"eq_rd_heart","eq_se_brooch"},{"eq_rd_heart","eq_sl_staff"},{"eq_tw_pendant","eq_rd_heart"}},
+   early={{"eq_sl_staff","eq_se_brooch"},{"eq_sl_staff","eq_cm_chain"},{"eq_se_brooch","eq_cm_chain"}},
+  },
+ },
+ -- Explicit starter items from the general gear guide. These are the ONLY
+ -- automatic fallbacks for other known-role heroes (no guessed hero builds).
+ starter = {
+  dps={{"eq_ds_gauntlet","eq_sl_bow"},{"eq_ds_gauntlet","eq_ds_charm"},{"eq_ds_gauntlet","eq_ds_wristguard"},{"eq_sl_bow","eq_ds_charm"},{"eq_ds_charm","eq_ds_wristguard"}},
+  tank={{"eq_ds_helm","eq_ds_ward"},{"eq_ds_ward","eq_sl_buckler"},{"eq_ds_helm","eq_sl_buckler"},{"eq_ds_wrap","eq_sl_buckler"}},
+  healer={{"eq_sl_staff","eq_cm_chain"},{"eq_sl_staff","eq_ds_ward"},{"eq_cm_chain","eq_ds_ward"},{"eq_sb_beads","eq_ds_ward"}},
+  support={{"eq_cm_chain","eq_db_helmet"},{"eq_sl_staff","eq_cm_chain"},{"eq_sl_staff","eq_se_brooch"}},
+ },
 }
-for role, names in pairs({
-	dps = {"Longclaw Gauntlet", "Gun Devil's Maw", "Fused Devil Scythe", "Slime Lord's Katana",
-		"Staff of Seven Jewels", "Event Horizon", "Lance of the First", "Hellfire Fang"},
-	tank = {"Brute Horn Helm", "Undying Rose Bulwark", "Abyssal Carapace", "Dragon Emperor Robe",
-		"Ribcage Plate"},
-	support = {"Control Chain", "Crown of the Black Eclipse", "Eclipse Scepter", "Gun Devil Heart",
-		"Crown of the Void", "High Shaman Crown", "Hunter's Book", "Kargalgan Staff"},
-}) do
-	for _, name in ipairs(names) do GearBuild.hints[normalizeName(name)] = role end
-end
 function GearBuild.def(piece)
-	if type(piece) ~= "table" or not Modules.Equip then return nil end
-	local ok, def = pcall(Modules.Equip.Def, piece.t)
-	return ok and type(def) == "table" and def or nil
+ if type(piece) ~= "table" or not Modules.Equip then return nil end
+ local ok, def = pcall(Modules.Equip.Def, piece.t)
+ return ok and type(def) == "table" and def or nil
 end
-function GearBuild.compatible(piece, role)
-	local def = GearBuild.def(piece)
-	if not def or not GearBuild.weights[role] or type(def.stats) ~= "table" then return false end
-	local hint = GearBuild.hints[normalizeName(def.name)]
-	if hint and hint ~= role and not (hint == "support" and role == "healer") then return false end
-	local st = {}
-	for _, key in ipairs(def.stats) do st[key] = true end
-	if role == "dps" then
-		return (st.atk and (st.crit or st.critDmg or st.spd or st.sp or st.en)) or (st.crit and st.critDmg)
-	elseif role == "tank" then
-		return st.hp and (st.dr or st.dodge or st.ls) or (st.dr and st.dodge)
-	elseif role == "healer" then
-		return st.heal or st.en or (st.spd and st.hp)
-	end
-	return st.en or (st.spd and (st.hp or st.heal)) or (hint == "support")
+function GearBuild.pairsFor(hero)
+ local out, profile = {}, GearBuild.profiles[hero.target]
+ if profile then
+  for _, phase in ipairs({"late","mid","early"}) do
+   for _, pair in ipairs(profile[phase]) do out[#out+1]=pair end
+  end
+ end
+ for _, pair in ipairs(GearBuild.starter[hero.role] or {}) do out[#out+1]=pair end
+ return out
 end
-function GearBuild.score(piece, role)
-	if not GearBuild.compatible(piece, role) then return 0 end
-	local ok, values = pcall(Modules.Equip.Value, piece)
-	if not ok or type(values) ~= "table" then return 0 end
-	local score = 0
-	for key, weight in pairs(GearBuild.weights[role]) do
-		score = score + math.max(0, tonumber(values[key]) or 0) * weight
-	end
-	local def = GearBuild.def(piece)
-	local hint = def and GearBuild.hints[normalizeName(def.name)]
-	if hint == role or (role == "healer" and hint == "support") then score = score * 1.1 end
-	return score
+function GearBuild.compatible(piece, hero)
+ if not GearBuild.def(piece) or type(hero)~="table" then return false end
+ for _, pair in ipairs(GearBuild.pairsFor(hero)) do
+  if pair[1]==piece.t or pair[2]==piece.t then return true end
+ end
+ return false
+end
+-- Roll score is used only to compare copies of the SAME whitelisted item.
+function GearBuild.score(piece, hero)
+ if not GearBuild.compatible(piece, hero) then return 0 end
+ local ok, values = pcall(Modules.Equip.Value, piece)
+ if not ok or type(values) ~= "table" then return 0 end
+ local score = 0
+ for key, weight in pairs(GearBuild.weights[hero.role] or {}) do
+  score = score + math.max(0, tonumber(values[key]) or 0) * weight
+ end
+ return score
 end
 function GearBuild.quality(piece)
 	local ok, q = pcall(Modules.Equip.Quality, piece)
@@ -1473,56 +1521,80 @@ local function hasBenchGear(data, active)
 	end
 	return false
 end
--- Allocate across the whole active team, not just unowned gear. Each item and
--- item type may only be assigned once per hero. This fixes gear stuck on the wrong role.
+
+-- Preserve manual gear for unclassified heroes. For a
+-- classified hero, allocate only named guide pairs and explicitly listed items.
+-- Select complete pairs first, then a SINGLE partial piece if none is possible.
 function GearBuild.plan(data, slots)
-	local result, used = {}, {}
-	for _, row in ipairs(GearBuild.order(data)) do
-		for slot=1,slots do
-			local gid = (data.equip[row.uid] or {})[slot]
-			local piece = data.gear[gid or ""]
-			if piece and (row.hero.role=="unknown" or not GearBuild.def(piece)) then used[gid]=true end
-		end
-	end
-	for _, row in ipairs(GearBuild.order(data)) do
-		local uid, role = row.uid, row.hero.role
-		local desired, types = {}, {}
-		local worn = data.equip[uid] or {}
-		for slot = 1, slots do
-			local best, bestScore = "", 0
-			local current = data.gear[worn[slot] or ""]
-			if role == "unknown" or (current and not GearBuild.def(current)) then
-				if current then best = worn[slot] end
-			else
-				local base = table.clone(desired)
-				for k=slot,slots do base[k]="" end
-				local baseline = evalHeroWithGear(data, uid, base, role)
-				for gid, piece in pairs(data.gear) do
-					if type(gid) == "string" and type(piece) == "table" and not used[gid] and not types[piece.t] then
-						local score = GearBuild.score(piece, role)
-						if score > 0 and baseline > 0 then
-							local candidate = table.clone(base)
-							candidate[slot]=gid
-							local value=evalHeroWithGear(data, uid, candidate, role)
-							if value > 0 then score=score*.25+math.max(0,(value-baseline)/baseline)*100 end
-						end
-						if score > 0 and (score > bestScore + 1e-6 or (math.abs(score-bestScore) <= 1e-6
-							and (gid == worn[slot] or (best ~= worn[slot] and gid < best)))) then
-							best, bestScore = gid, score
-						end
-					end
-				end
-			end
-			desired[slot] = best
-			if best ~= "" then
-				used[best]=true
-				local kind=data.gear[best].t
-				if kind then types[kind]=true end
-			end
-		end
-		result[uid] = desired
-	end
-	return result
+ local result, used, ranks = {}, {}, {}
+ local rows = GearBuild.order(data)
+ for _, row in ipairs(rows) do
+  if #GearBuild.pairsFor(row.hero)==0 then
+   local worn=data.equip[row.uid] or {}
+   for slot=1,slots do
+    local gid=worn[slot]
+    if gid and data.gear[gid] then used[gid]=true end
+   end
+  end
+ end
+ for _, row in ipairs(rows) do
+  local uid, hero = row.uid, row.hero
+  local worn, desired = data.equip[uid] or {}, {}
+  local builds = GearBuild.pairsFor(hero)
+  for slot=1,slots do desired[slot]="" end
+  if #builds==0 then
+   for slot=1,slots do
+    if data.gear[worn[slot] or ""] then desired[slot]=worn[slot] end
+   end
+  else
+   -- Index all eligible copies in inventory once per hero. Stats/quality are
+   -- only tiebreakers within one exact item ID, never across builds.
+   local copies={}
+   local wornSet={}
+   for _, gid in pairs(worn) do wornSet[gid]=true end
+   for gid,piece in pairs(data.gear) do
+    if type(gid)=="string" and not used[gid] and GearBuild.compatible(piece,hero) then
+     local val=GearBuild.score(piece,hero)
+     local q=GearBuild.quality(piece) or 0
+     local prev=copies[piece.t]
+     if not prev or val>prev.score+1e-6 or (math.abs(val-prev.score)<=1e-6
+      and (q>prev.q+1e-6 or (math.abs(q-prev.q)<=1e-6
+       and ((wornSet[gid] and not wornSet[prev.gid]) or ((wornSet[gid]==true)==(wornSet[prev.gid]==true) and gid<prev.gid))))) then
+      copies[piece.t]={gid=gid,score=val,q=q}
+     end
+    end
+   end
+   local selected
+   if slots>=2 then
+    for i,pair in ipairs(builds) do
+     local a,b=copies[pair[1]],copies[pair[2]]
+     if a and b and a.gid~=b.gid then
+      selected={a.gid,b.gid}; ranks[uid]=i; break
+     end
+    end
+   end
+   if not selected then
+    for _,pair in ipairs(builds) do
+     local choice=copies[pair[1]] or copies[pair[2]]
+     if choice then selected={choice.gid}; break end
+    end
+   end
+   -- Keep a selected copy in its existing slot, avoiding needless unequip/equip.
+   for _,gid in ipairs(selected or {}) do
+    for slot=1,slots do if worn[slot]==gid then desired[slot]=gid end end
+   end
+   for _,gid in ipairs(selected or {}) do
+    local placed=false
+    for _,current in ipairs(desired) do if current==gid then placed=true end end
+    if not placed then
+     for slot=1,slots do if desired[slot]=="" then desired[slot]=gid; break end end
+    end
+    used[gid]=true
+   end
+  end
+  result[uid]=desired
+ end
+ return result,ranks
 end
 local function syncGearForTeam(data)
 	gearState.lastTeam = nil
@@ -1530,6 +1602,7 @@ local function syncGearForTeam(data)
 	local expected = table.clone(data.team)
 	local curData = activeGearData(expected)
 	if not curData or curData.smithPending then return nil end
+	if not GearBuild.def({t="eq_ds_gauntlet"}) then return nil end -- live item catalog unavailable
 	local active, gearSlots = {}, gearSlotsCount()
 	for _, uid in ipairs(expected) do active[uid] = true end
 	local desired = GearBuild.plan(curData, gearSlots)
@@ -1608,8 +1681,8 @@ function GearBuild.oreReserve(data)
 end
 function GearBuild.investable(piece, hero)
 	return hero.target ~= nil and type(piece) == "table"
-		and ((tonumber(piece.r) or 0) >= 4 or (piece.r == 3 and GearBuild.hints[normalizeName((GearBuild.def(piece) or {}).name)] ~= nil))
-		and GearBuild.score(piece, hero.role) > 0
+		and (tonumber(piece.r) or 0) >= 3
+		and GearBuild.compatible(piece, hero)
 end
 function GearBuild.activeItems(data)
 	local list = {}
@@ -1643,10 +1716,16 @@ function GearBuild.resolvePending(data, expected)
 	for _, uid in ipairs(expected) do if uid == owner then active = true end end
 	if not active then return nil end -- don't decide a manually opened roll on a bench item
 	local hero = heroInfo(data, owner)
-	if not GearBuild.investable(old, hero) then return nil end
+	if not GearBuild.investable(old, hero) then
+		if not hero.target then return nil end
+		-- Keep existing stats; do not accept a roll on an obsolete build item.
+		local res = invokeRemote("Gear", "keep")
+		if not (res and res.ok) then return nil end
+		return GearBuild.readAfter(expected, function(live) return not live.smithPending end)
+	end
 	local new = table.clone(old)
 	new.s = p.s
-	local oldScore, newScore = GearBuild.score(old, hero.role), GearBuild.score(new, hero.role)
+	local oldScore, newScore = GearBuild.score(old, hero), GearBuild.score(new, hero)
 	local oldQ, newQ = GearBuild.quality(old), GearBuild.quality(new)
 	if not oldQ or not newQ then return nil end
 	local take = newScore > oldScore + 1e-6 and newQ + 1e-6 >= oldQ
@@ -1700,7 +1779,7 @@ function GearBuild.spare(data, gid, item)
 	-- Reserve enough copies for every compatible role in the planned pool.
 	local keep = 1
 	local roles = 0
-	for _, t in ipairs(TARGETS) do if GearBuild.compatible(item, t.role) then roles=roles+1 end end
+	for i, t in ipairs(TARGETS) do if GearBuild.compatible(item, {target=i,role=t.role}) then roles=roles+1 end end
 	keep = math.max(keep, roles)
 	local sameCount = 0
 	for _, g in pairs(data.gear) do if type(g)=="table" and g.t==item.t then sameCount=sameCount+1 end end
@@ -1945,7 +2024,7 @@ local function tryStory(data)
 	return false
 end
 
--- Craft or replay only a known Story map with role-compatible gear missing
+-- Craft or replay only a known Story map with guide-listed gear missing
 -- from the current lineup. New Story and Raid still take priority.
 function GearBuild.farmPick(data)
 	local story, equip = Modules.Story, Modules.Equip
@@ -1988,47 +2067,49 @@ function GearBuild.farmPick(data)
 			end
 		end
 	end
-	local owners = mapGearOwners(data)
-	for _, row in ipairs(GearBuild.order(data)) do
-		local role = row.hero.role
-		local worn, types = data.equip[row.uid] or {}, {}
-		local weak = math.huge
-		for slot=1,gearSlotsCount() do
-			local g = data.gear[worn[slot] or ""]
-			if g then types[g.t] = true end
-			weak = math.min(weak, GearBuild.score(g, role))
-		end
-		for _, key in ipairs(equip.Order) do
-			local def = GearBuild.def({t=key})
-			local pick = def and safe[def.map]
-			-- Farm stable map pieces, not event/boss-only or very rare lottery pieces.
-			if pick and tonumber(def.r) and def.r>=3 and def.r<=4 and not types[key]
-				and GearBuild.compatible({t=key}, role) then
-				local spare = false
-				for gid,g in pairs(data.gear) do
-					if type(g)=="table" and g.t==key and not owners[gid] then spare=true break end
-				end
-				if not spare then
-					local sample = {t=key,r=def.r,l=0,s={}}
-					local valid = true
-					for _, stat in ipairs(def.stats) do
-						local ok, lo, hi = pcall(equip.RollRange, key, stat)
-						if not ok or not tonumber(lo) or not tonumber(hi) then valid=false break end
-						sample.s[stat] = lo+(hi-lo)*.7
-					end
-					local score = valid and GearBuild.score(sample, role) or 0
-					if score > math.max(.01, weak*1.2) then
-						local benefit = (score-weak)/(1+weak)
-						local value = benefit * (row.hero.target and 1.5 or 1) * (role=="dps" and 1.2 or 1)
-						if not priority or value > priority then
-							priority = value
-							best = {key=key, name=def.name, uid=row.uid, role=role, stage=pick.stage, diff=pick.diff, map=pick.map}
-						end
-					end
-				end
-			end
-		end
-	end
+
+ local desired,ranks = GearBuild.plan(data,gearSlotsCount())
+ local planned=setmetatable({equip=desired},{__index=data})
+ local owners=mapGearOwners(planned)
+ for _,row in ipairs(GearBuild.order(data)) do
+  local builds=GearBuild.pairsFor(row.hero)
+  local currentRank=ranks[row.uid] or (#builds+1)
+  local available={}
+  for gid,item in pairs(data.gear) do
+   if type(item)=="table" and GearBuild.compatible(item,row.hero) and (not owners[gid] or owners[gid]==row.uid) then
+    available[item.t]=true
+   end
+  end
+  for rank=1,currentRank-1 do
+   local pair=builds[rank]
+   local missing,canFinish={},true
+   for _,key in ipairs(pair) do
+    if not available[key] then
+     local def=GearBuild.def({t=key})
+     local pick=def and safe[def.map]
+     -- Story/craft targets only; never start an extra Raid or Boss Rush here.
+     if pick and tonumber(def.r) and def.r>=3 and def.r<=5 then
+      missing[#missing+1]={key=key,def=def,pick=pick}
+     else canFinish=false end
+    end
+   end
+   if #missing>0 and (canFinish or (currentRank>#builds
+     and (desired[row.uid][1] or "")=="" and (desired[row.uid][2] or "")=="")) then
+    for _,m in ipairs(missing) do
+     -- Prefer finishing a pair, then accessible Legendary/Epic upgrades before
+     -- rarer Mythic drops. A later phase is eligible only when obtainable.
+     local value=(canFinish and 100 or 0)+(#missing==1 and 30 or 0)
+      + (m.def.r<=4 and 20 or 0) + (currentRank-rank)/math.max(1,#builds)
+      + (row.hero.target and 5 or 0) + (row.hero.role=="dps" and 2 or 0)
+     if not priority or value>priority then
+      priority=value
+      best={key=m.key,name=m.def.name,uid=row.uid,role=row.hero.role,
+       stage=m.pick.stage,diff=m.pick.diff,map=m.pick.map}
+     end
+    end
+   end
+  end
+ end
 	if not best and isEnabled("Limit Break Gear") then
 		for _, row in ipairs(GearBuild.activeItems(data)) do
 			local item=data.gear[row.gid]
