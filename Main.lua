@@ -1346,64 +1346,93 @@ end
 local function crestDef(id)
 	return id and Modules.Crests and Modules.Crests.Defs and Modules.Crests.Defs[id]
 end
+-- Explicit progression from the supplied role guide; game IDs are stable across name changes.
+Smart.crestPaths = {
+ support={"crest_frozen","crest_twin","crest_celestial"},
+ healer={"crest_frozen","crest_twin","crest_celestial"},
+ tank={"crest_dragon","crest_moon","crest_celestial"},
+ dps={"crest_water","crest_susanoo","crest_drums","crest_void"},
+}
 local function crestScore(role, id)
-	local d = crestDef(id)
-	if not d then return 0, false end
-	local st, r = d.stats or {}, tonumber(d.r) or 0
-	local atk, hp = tonumber(st.atk) or 0, tonumber(st.hp) or 0
-	local sp, en = tonumber(st.sp) or 0, tonumber(st.en) or 0
-	if role == "support" or role == "healer" then
-		return (sp + en) * 100 + r, sp > 0 and en > 0
-	elseif role == "tank" then
-		return hp * 100 + r, r >= 3 and hp > 0
-	end
-	return atk * 100 + r, r >= 3 and atk > 0
+ local path=Smart.crestPaths[role]
+ if not path or not crestDef(id) then return 0,false end
+ for i,key in ipairs(path) do if key==id then return i,true end end
+ return 0,false
 end
-local function crestNeedsUpgrade(hero, id)
-	local _, suitable = crestScore(hero.role, id)
-	local def = crestDef(id)
-	local rarity = def and tonumber(def.r) or 0
-	return not suitable or (raidProgress.loss ~= nil and hero.target >= 5 and rarity < 4)
+function Smart.crestGoal(data, hero)
+ local path=Smart.crestPaths[hero.role]
+ if not path then return 0 end
+ local phase=Smart.guidePhase and Smart.guidePhase(data,hero) or 1
+ local goal=phase==3 and #path or (phase==2 and 2 or 1)
+ -- Preserve the existing raid-loss recovery goal: aim for the correct Mythic first.
+ if raidProgress.loss and hero.target and hero.target>=5 then
+  goal=math.max(goal,hero.role=="dps" and 3 or 2)
+ end
+ return goal
+end
+local function crestNeedsUpgrade(hero, id, data)
+ local score,suitable=crestScore(hero.role,id)
+ local goal=Smart.crestGoal(data,hero)
+ if goal==0 then return false end
+ local def=crestDef(id)
+ -- An unrelated Secret is still valuable. Don't sacrifice it for a lower rarity.
+ if not suitable and def and tonumber(def.r)==5 and goal<#Smart.crestPaths[hero.role] then return false end
+ return not suitable or score<goal
 end
 local function chooseCrest(hero, old, new)
-	local oldScore, oldGood = crestScore(hero.role, old)
-	local newScore, newGood = crestScore(hero.role, new)
-	if not oldGood then return newGood or newScore > oldScore end
-	if not newGood then return false end
-	local od, nd = crestDef(old), crestDef(new)
-	local oldR, newR = tonumber(od.r) or 0, tonumber(nd.r) or 0
-	if raidProgress.loss and hero.target >= 5 and oldR < 4 then return newR >= 4 end
-	return false
+ local oldScore,oldGood=crestScore(hero.role,old)
+ local newScore,newGood=crestScore(hero.role,new)
+ if not newGood or (oldGood and newScore<=oldScore) then return false end
+ local od,nd=crestDef(old),crestDef(new)
+ if od and tonumber(od.r)==5 and (tonumber(nd.r) or 0)<5 then return false end
+ return true
+end
+function Smart.crestHeroes(data)
+ local list,seen={},{}
+ for _,hero in ipairs(orderedTargets(data)) do
+  if Smart.crestPaths[hero.role] then list[#list+1]=hero;seen[hero.k]=true end
+ end
+ for _,uid in ipairs(data.team or {}) do
+  if not seen[uid] then
+   local hero=heroInfo(data,uid)
+   if Smart.crestPaths[hero.role] then list[#list+1]=hero;seen[uid]=true end
+  end
+ end
+ return list,seen
 end
 local function autoCrests(data)
-	if not Modules.Crests or not isEnabled("Traits") then return end
-	-- Resolve a pending roll only for a target; never overwrite a suitable old crest.
-	local pending = data.crestPending
-	if type(pending) == "table" then
-		local idx = targetIndex(data, pending.k)
-		if idx then
-			local old = data.crests and data.crests[pending.k]
-			local replace = chooseCrest({ role = TARGETS[idx].role, target = idx }, old, pending.c)
-			invokeRemote("Crest", replace and "replace" or "keep", nil)
-		end
-		return
-	end
-	if (tonumber(data.crestTokens) or 0) < (tonumber(Modules.Crests.RollCost) or 1) then return end
-	for _, hero in ipairs(orderedTargets(data)) do
-		local old = data.crests and data.crests[hero.k]
-		if crestNeedsUpgrade(hero, old) then
-			local res = invokeRemote("Crest", "roll", hero.k)
-			if not (res and res.ok and type(res.res) == "table") then return end
-			local rolled = res.res
-			if rolled.pending and rolled.old and rolled.key == hero.k then
-				local replace = chooseCrest(hero, rolled.old, rolled.crest)
-				invokeRemote("Crest", replace and "replace" or "keep", nil)
-			end
-			-- One roll per cycle, re-read live state before another.
-			return
-		end
-	end
+ if not Modules.Crests or not isEnabled("Traits") then return end
+ local list,seen=Smart.crestHeroes(data)
+ local pending=data.crestPending
+ if type(pending)=="table" then
+  if seen[pending.k] then
+   local hero=heroInfo(data,pending.k)
+   local old=data.crests and data.crests[pending.k]
+   invokeRemote("Crest",chooseCrest(hero,old,pending.c) and "replace" or "keep",nil)
+  end
+  return
+ end
+ if (tonumber(data.crestTokens) or 0)<(tonumber(Modules.Crests.RollCost) or 1) then return end
+ -- Complete everybody's early crest before chasing Mythic/Secret for a single hero.
+ local best,lowest
+ for _,hero in ipairs(list) do
+  local old=data.crests and data.crests[hero.k]
+  if crestNeedsUpgrade(hero,old,data) then
+   local score,suitable=crestScore(hero.role,old)
+   local def=crestDef(old)
+   if not suitable and def and tonumber(def.r)==5 then score=#Smart.crestPaths[hero.role]-1 end
+   if not best or score<lowest then best,lowest=hero,score end
+  end
+ end
+ if not best then return end
+ local res=invokeRemote("Crest","roll",best.k)
+ if not (res and res.ok and type(res.res)=="table") then return end
+ local rolled=res.res
+ if rolled.pending and rolled.old and rolled.key==best.k then
+  invokeRemote("Crest",chooseCrest(best,rolled.old,rolled.crest) and "replace" or "keep",nil)
+ end
 end
+
 local function updateHeroCard(card, data, uid)
 	if type(uid) ~= "string" or uid == "" then uid = nil end
 	local hero = uid and heroInfo(data, uid)
@@ -1550,56 +1579,56 @@ local GearBuild = {
   healer = { heal=20, en=12, spd=12, hp=.004, dr=4, dodge=3 },
   support = { en=18, spd=13, hp=.004, dr=4, dodge=3, heal=4 },
  },
- -- Numbers match TARGETS, including the base forms of every hero.
+ -- Each pair comes from the supplied gear guide. Within a phase the later
+ -- upgrade is listed first; no unrelated fallback IDs are auto-equipped.
  profiles = {
-  [1] = { -- Wrath Shield Hero
-   late={{"eq_sb_mantle","eq_wb_carapace"},{"eq_sb_mantle","eq_rd_ribs"}},
-   mid={{"eq_ds_mantle","eq_bl_helm"},{"eq_rd_heart","eq_rd_ribs"},{"eq_ed_crown","eq_rd_ribs"},{"eq_s2_hat","eq_gb_cloak"}},
-   early={{"eq_bl_helm","eq_rd_ribs"},{"eq_bl_helm","eq_nr_gourd"},{"eq_bl_helm","eq_ds_ward"},{"eq_gl_shroud","eq_ds_ward"}},
+  tank={
+   early={{"eq_rd_ribs","eq_bl_helm"}},
+   mid={{"eq_gb_cloak","eq_s2_hat"},{"eq_tw_mantle","eq_rd_heart"},{"eq_rd_ribs","eq_rd_heart"}},
+   late={{"eq_sb_mantle","eq_wb_carapace"}},
   },
-  [2] = { -- Twin Wolf Lord
-   late={{"eq_tw_scythe","eq_gl_staff"}},
-   mid={{"eq_rd_cannon","eq_rd_gun"},{"eq_ff_core","eq_bl_lanza"},{"eq_ff_core","eq_db_core"},{"eq_bl_lanza","eq_cm_mantle"}},
-   early={{"eq_rd_cannon","eq_db_bracer"},{"eq_db_bracer","eq_op_yoru"},{"eq_sl_staff","eq_se_brooch"}},
+  healer={
+   early={{"eq_sl_staff","eq_se_brooch"}},
+   mid={{"eq_tw_pendant","eq_sl_crown"},{"eq_tw_pendant","eq_rd_heart"},{"eq_sl_staff","eq_rd_heart"}},
+   late={{"eq_sb_mantle","eq_sb_throne"},{"eq_ed_flail","glacier_leash"}},
   },
-  [3] = { -- Requiem Gangstar
-   late={{"eq_sb_mantle","eq_sb_throne"},{"eq_sl_crown","eq_sb_throne"},{"eq_sb_throne","eq_rd_heart"}},
-   mid={{"eq_sl_crown","eq_rd_heart"},{"eq_rd_heart","eq_sl_staff"},{"eq_tw_pendant","eq_rd_heart"},{"eq_tw_pendant","eq_sl_crown"}},
-   early={{"eq_sb_beads","eq_ds_ward"},{"eq_sl_staff","eq_se_brooch"},{"eq_sl_staff","eq_cm_chain"}},
+  support={
+   early={{"eq_sl_staff","eq_se_brooch"}},
+   mid={{"eq_tw_pendant","eq_sl_crown"},{"eq_tw_pendant","eq_rd_heart"},{"eq_sl_staff","eq_rd_heart"}},
+   late={{"eq_ed_flail","glacier_leash"},{"eq_sb_mantle","eq_sb_throne"}},
   },
-  [4] = { -- King of Curses: basic-hit boss build
-   late={{"eq_tw_scythe","eq_gl_staff"},{"eq_c2_staff","eq_rd_maw"},{"eq_n2_scythe","eq_s2_bat"}},
-   mid={{"eq_rd_cannon","eq_rd_gun"},{"eq_ff_core","eq_bl_lanza"},{"eq_ff_core","eq_db_core"}},
-   early={{"eq_rd_cannon","eq_db_bracer"},{"eq_db_bracer","eq_op_yoru"},{"eq_nr_bow","eq_sl_axe"},{"eq_op_magma","eq_op_yoru"}},
-  },
-  [5] = { -- Demon Lord of the Tempest
-   late={{"eq_tw_scythe","eq_gl_staff"},{"eq_rd_gun","eq_rd_maw"}},
-   mid={{"eq_rd_cannon","eq_rd_gun"},{"eq_tw_bow","eq_op_yoru"},{"eq_ff_core","eq_bl_lanza"},{"eq_ff_core","eq_db_core"},{"eq_bl_lanza","eq_cm_mantle"}},
-   early={{"eq_rd_cannon","eq_db_bracer"},{"eq_db_bracer","eq_op_yoru"}},
-  },
-  [6] = { -- Conqueror of Flames: use the Burn synergy from the hero guide.
-   late={{"eq_tw_scythe","eq_gl_staff"},{"eq_tw_bow","eq_gl_staff"}},
-   mid={{"eq_rd_cannon","eq_rd_gun"},{"eq_ff_core","eq_bl_lanza"},{"eq_ff_core","eq_db_core"}},
-   early={{"eq_rd_cannon","eq_db_bracer"},{"eq_db_bracer","eq_op_yoru"}},
-  },
-  [7] = { -- Bankai / Unbound Captain
-   late={{"eq_sb_mantle","eq_sb_throne"},{"eq_sl_crown","eq_sb_throne"}},
-   mid={{"eq_sl_crown","eq_rd_heart"},{"eq_rd_heart","eq_sl_staff"},{"eq_tw_pendant","eq_rd_heart"},{"eq_tw_pendant","eq_sl_crown"}},
-   early={{"eq_sb_beads","eq_cm_chain"},{"eq_sl_staff","eq_se_brooch"},{"eq_sl_staff","eq_cm_chain"}},
-  },
-  [8] = { -- Chief of the Kingdom of Science
-   late={{"eq_sb_mantle","eq_sb_throne"},{"eq_sl_crown","eq_sb_throne"}},
-   mid={{"eq_sl_crown","eq_rd_heart"},{"eq_rd_heart","eq_se_brooch"},{"eq_rd_heart","eq_sl_staff"},{"eq_tw_pendant","eq_rd_heart"}},
-   early={{"eq_sl_staff","eq_se_brooch"},{"eq_sl_staff","eq_cm_chain"},{"eq_se_brooch","eq_cm_chain"}},
+  dps={
+   early={{"eq_rd_cannon","eq_db_bracer"}},
+   mid={{"eq_rd_cannon","eq_rd_gun"}},
+   late={{"eq_gl_staff","eq_tw_scythe"}},
   },
  },
- -- Explicit starter items from the general gear guide. These are the ONLY
- -- automatic fallbacks for other known-role heroes (no guessed hero builds).
- starter = {
-  dps={{"eq_ds_gauntlet","eq_sl_bow"},{"eq_ds_gauntlet","eq_ds_charm"},{"eq_ds_gauntlet","eq_ds_wristguard"},{"eq_sl_bow","eq_ds_charm"},{"eq_ds_charm","eq_ds_wristguard"}},
-  tank={{"eq_ds_helm","eq_ds_ward"},{"eq_ds_ward","eq_sl_buckler"},{"eq_ds_helm","eq_sl_buckler"},{"eq_ds_wrap","eq_sl_buckler"}},
-  healer={{"eq_sl_staff","eq_cm_chain"},{"eq_sl_staff","eq_ds_ward"},{"eq_cm_chain","eq_ds_ward"},{"eq_sb_beads","eq_ds_ward"}},
-  support={{"eq_cm_chain","eq_db_helmet"},{"eq_sl_staff","eq_cm_chain"},{"eq_sl_staff","eq_se_brooch"}},
+ -- The last row of the DPS guide names specific units, not all damage dealers.
+ specificDps={
+  numberonehero={
+   late={{"eq_n2_scythe","eq_rd_maw"}},
+   mid={{"eq_gl_staff","eq_rd_maw"},{"eq_rd_cannon","eq_rd_gun"}},
+  },
+  soulking={
+   late={{"eq_rp_mask","eq_el_lance"}},
+   mid={{"eq_gl_staff","eq_tw_scythe"},{"eq_rd_cannon","eq_rd_gun"}},
+  },
+  maskedsovereign={
+   late={{"eq_rp_mask","eq_el_lance"}},
+   mid={{"eq_gl_staff","eq_tw_scythe"},{"eq_rd_cannon","eq_rd_gun"}},
+  },
+  stitchedscythemaster={
+   late={{"eq_rp_mask","eq_el_lance"}},
+   mid={{"eq_gl_staff","eq_tw_scythe"},{"eq_rd_cannon","eq_rd_gun"}},
+  },
+  finalmoonfang={
+   late={{"eq_rp_mask","eq_el_lance"}},
+   mid={{"eq_gl_staff","eq_tw_scythe"},{"eq_rd_cannon","eq_rd_gun"}},
+  },
+  crimsonlioness={
+   late={{"eq_s2_bat","eq_ef_fang"}},
+   mid={{"eq_s2_bat","eq_tw_scythe"},{"eq_gl_staff","eq_tw_scythe"},{"eq_rd_cannon","eq_rd_gun"}},
+  },
  },
 }
 function GearBuild.def(piece)
@@ -1607,15 +1636,39 @@ function GearBuild.def(piece)
  local ok, def = pcall(Modules.Equip.Def, piece.t)
  return ok and type(def) == "table" and def or nil
 end
+function GearBuild.profile(hero)
+ local profile=GearBuild.profiles[hero.role]
+ if not profile then return nil end
+ if hero.role=="dps" then
+  local exact=GearBuild.specificDps[normalizeName(hero.name)]
+  if exact then return {early=profile.early,mid=exact.mid,late=exact.late} end
+ end
+ return profile
+end
 function GearBuild.pairsFor(hero)
- local out, profile = {}, GearBuild.profiles[hero.target]
+ local out,phases={},{}
+ local profile=GearBuild.profile(hero)
  if profile then
-  for _, phase in ipairs({"late","mid","early"}) do
-   for _, pair in ipairs(profile[phase]) do out[#out+1]=pair end
+  for _,phase in ipairs({"late","mid","early"}) do
+   for _,pair in ipairs(profile[phase]) do
+    out[#out+1]=pair
+    phases[#phases+1]=({early=1,mid=2,late=3})[phase]
+   end
   end
  end
- for _, pair in ipairs(GearBuild.starter[hero.role] or {}) do out[#out+1]=pair end
- return out
+ return out,phases
+end
+function Smart.guidePhase(data,hero)
+ local worn={}
+ for _,gid in pairs((data.equip or {})[hero.k] or {}) do
+  local item=(data.gear or {})[gid]
+  if type(item)=="table" then worn[item.t]=true end
+ end
+ local builds,phases=GearBuild.pairsFor(hero)
+ for i,pair in ipairs(builds) do
+  if worn[pair[1]] and worn[pair[2]] then return phases[i] end
+ end
+ return 1
 end
 function GearBuild.compatible(piece, hero)
  if not GearBuild.def(piece) or type(hero)~="table" then return false end
@@ -1741,8 +1794,13 @@ end
 -- classified hero, allocate only named guide pairs and explicitly listed items.
 -- Select complete pairs first, then a SINGLE partial piece if none is possible.
 function GearBuild.plan(data, slots)
- local result, used, ranks = {}, {}, {}
+ local result, used, ranks, protected = {}, {}, {}, {}
  local rows = GearBuild.order(data)
+ for _,row in ipairs(rows) do
+  for _,gid in pairs(data.equip[row.uid] or {}) do
+   if GearBuild.compatible(data.gear[gid],row.hero) then protected[gid]=row.uid end
+  end
+ end
  for _, row in ipairs(rows) do
   if #GearBuild.pairsFor(row.hero)==0 then
    local worn=data.equip[row.uid] or {}
@@ -1755,7 +1813,7 @@ function GearBuild.plan(data, slots)
  for _, row in ipairs(rows) do
   local uid, hero = row.uid, row.hero
   local worn, desired = data.equip[uid] or {}, {}
-  local builds = GearBuild.pairsFor(hero)
+  local builds, phases = GearBuild.pairsFor(hero)
   for slot=1,slots do desired[slot]="" end
   if #builds==0 then
    for slot=1,slots do
@@ -1768,7 +1826,7 @@ function GearBuild.plan(data, slots)
    local wornSet={}
    for _, gid in pairs(worn) do wornSet[gid]=true end
    for gid,piece in pairs(data.gear) do
-    if type(gid)=="string" and not used[gid] and GearBuild.compatible(piece,hero) then
+    if type(gid)=="string" and not used[gid] and (not protected[gid] or protected[gid]==uid) and GearBuild.compatible(piece,hero) then
      local val=GearBuild.score(piece,hero)
      local q=GearBuild.quality(piece) or 0
      local prev=copies[piece.t]
@@ -1779,19 +1837,43 @@ function GearBuild.plan(data, slots)
      end
     end
    end
+   -- A previously equipped high-stage piece is never discarded for a lower pair.
+   -- Shared items belong to their earliest listed stage for this comparison.
+   local itemPhase={}
+   for i,pair in ipairs(builds) do
+    for _,key in ipairs(pair) do itemPhase[key]=math.min(itemPhase[key] or 3,phases[i]) end
+   end
+   local floor=1
+   for _,gid in pairs(worn) do
+    local item=data.gear[gid]
+    if item and itemPhase[item.t] and not used[gid] then floor=math.max(floor,itemPhase[item.t]) end
+   end
    local selected
    if slots>=2 then
     for i,pair in ipairs(builds) do
      local a,b=copies[pair[1]],copies[pair[2]]
-     if a and b and a.gid~=b.gid then
+     if a and b and a.gid~=b.gid and phases[i]>=floor then
       selected={a.gid,b.gid}; ranks[uid]=i; break
      end
     end
    end
    if not selected then
-    for _,pair in ipairs(builds) do
-     local choice=copies[pair[1]] or copies[pair[2]]
-     if choice then selected={choice.gid}; break end
+    for i,pair in ipairs(builds) do
+     for _,key in ipairs(pair) do
+      local choice=copies[key]
+      if choice and itemPhase[key]>=floor then selected={choice.gid}; ranks[uid]=i+1; break end
+     end
+     if selected then break end
+    end
+    -- Before the first named guide piece drops, retain manual equipment only.
+    -- Never auto-equip unlisted equipment from inventory.
+    if not selected then
+     selected={}
+     for _,gid in ipairs(worn) do
+      if data.gear[gid] and not used[gid] and (not protected[gid] or protected[gid]==uid) then
+       selected[#selected+1]=gid
+      end
+     end
     end
    end
    -- Keep a selected copy in its existing slot, avoiding needless unequip/equip.
@@ -1895,7 +1977,7 @@ function GearBuild.oreReserve(data)
 	return reserve
 end
 function GearBuild.investable(piece, hero)
-	return hero.target ~= nil and type(piece) == "table"
+	return (hero.target ~= nil or GearBuild.specificDps[normalizeName(hero.name)]~=nil) and type(piece) == "table"
 		and (tonumber(piece.r) or 0) >= 3
 		and GearBuild.compatible(piece, hero)
 end
@@ -1994,7 +2076,12 @@ function GearBuild.spare(data, gid, item)
 	-- Reserve enough copies for every compatible role in the planned pool.
 	local keep = 1
 	local roles = 0
-	for i, t in ipairs(TARGETS) do if GearBuild.compatible(item, {target=i,role=t.role}) then roles=roles+1 end end
+	for i,t in ipairs(TARGETS) do
+  if GearBuild.compatible(item,{target=i,role=t.role,name=t.name}) then roles=roles+1 end
+ end
+ for _,row in ipairs(GearBuild.order(data)) do
+  if not row.hero.target and GearBuild.compatible(item,row.hero) then roles=roles+1 end
+ end
 	keep = math.max(keep, roles)
 	local sameCount = 0
 	for _, g in pairs(data.gear) do if type(g)=="table" and g.t==item.t then sameCount=sameCount+1 end end
@@ -2423,7 +2510,10 @@ function GearBuild.farmPick(data)
      local def=GearBuild.def({t=key})
      local pick=def and safe[def.map]
      -- Story/craft targets only; never start an extra Raid or Boss Rush here.
-     if pick and tonumber(def.r) and def.r>=3 and def.r<=5 then
+     -- Named late-game Story secrets are eligible only after a complete mid build.
+     local storySecret=(key=="eq_n2_scythe" or key=="eq_s2_bat") and pick and pick.boss
+      and Smart.guidePhase(planned,row.hero)>=2
+     if pick and tonumber(def.r) and def.r>=3 and (def.r<=5 or storySecret) then
       missing[#missing+1]={key=key,def=def,pick=pick}
      else canFinish=false end
     end
