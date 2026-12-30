@@ -11,7 +11,7 @@ local stopCurrent
 local Smart = {
  summon = {},
  story = {losses = {}, active = nil, goal = nil},
- farm = {buckets = {}, replays = {}, nextReplayAt = 0},
+ farm = {buckets = {}, replays = {}, raids = {}, nextReplayAt = 0},
 }
 
 local function report(kind, ...)
@@ -381,6 +381,7 @@ end
 
 local apl = {
  alive = running,
+ previousRaid = type(env.APL)=="table" and env.APL.raidProgress or nil,
  previousStoryLosses = type(env.APL) == "table" and type(env.APL.smartStory) == "table"
   and env.APL.smartStory.losses or nil,
 	conns = {},
@@ -597,7 +598,57 @@ local modeState = {
 local lossTimes = {}
 local storyNeedsLeave = false
 -- Current-session progression, accessible through APL.raidProgress for inspection.
-local raidProgress = { nextDiff = 1, active = nil, loss = nil, complete = false }
+local raidProgress = { nextDiff=1, bestCleared=0, active=nil, loss=nil, complete=false,
+ farmMode="infinite", preparing=false, needsLeave=false }
+-- Account + universe + boss scoping prevents reusing another account's progress.
+Smart.raidKey=tostring(game.GameId)..":"..tostring(LocalPlayer.UserId)..":"..tostring(Modules.Raid.BossKey)
+Smart.raidPath="APL_Raid_"..Smart.raidKey:gsub("[^%w_]","_")..".json"
+raidProgress.key=Smart.raidKey
+function Smart.saveRaid()
+ local r=raidProgress
+ local record={key=Smart.raidKey,bestCleared=r.bestCleared}
+ if r.loss then
+  record.loss={diff=r.loss.diff,snapshot=r.loss.snapshot,
+   checkedUnix=os.time()-math.max(0,os.clock()-r.loss.checkedAt)}
+ end
+ if type(env.APL_RaidSaves)~="table" then env.APL_RaidSaves={} end
+ env.APL_RaidSaves[Smart.raidKey]=record
+ -- Optional local persistence when the existing runner supplies file access.
+ -- No teleport hook or remote storage; ordinary Roblox sessions use memory only.
+ if type(writefile)=="function" then
+  pcall(function() writefile(Smart.raidPath,game:GetService("HttpService"):JSONEncode(record)) end)
+ end
+end
+function Smart.loadRaid()
+ local max=#(Modules.Raid.Diffs or {})
+ local previous=apl.previousRaid
+ local saved=type(env.APL_RaidSaves)=="table" and env.APL_RaidSaves[Smart.raidKey] or nil
+ if not saved and type(readfile)=="function" then
+  local ok,record=pcall(function() return game:GetService("HttpService"):JSONDecode(readfile(Smart.raidPath)) end)
+  if ok and type(record)=="table" and record.key==Smart.raidKey then saved=record end
+ end
+ local n=0
+ if type(previous)=="table" and (previous.key==Smart.raidKey or previous.key==nil) then
+  n=tonumber(previous.bestCleared) or ((tonumber(previous.nextDiff) or 1)-1)
+  if previous.key==Smart.raidKey and type(previous.samples)=="table" then Smart.farm.raids=previous.samples end
+  if not saved and type(previous.loss)=="table" then
+   saved={bestCleared=n,loss={diff=previous.loss.diff,snapshot=previous.loss.snapshot,
+    checkedUnix=os.time()-math.max(0,os.clock()-(tonumber(previous.loss.checkedAt) or os.clock()))}}
+  end
+ end
+ raidProgress.bestCleared=math.clamp(math.floor(math.max(n,tonumber(saved and saved.bestCleared) or 0)),0,max)
+ raidProgress.nextDiff=raidProgress.bestCleared+1
+ raidProgress.complete=raidProgress.bestCleared>=max
+ local loss=saved and saved.loss
+ if type(loss)=="table" and tonumber(loss.diff)==raidProgress.nextDiff
+  and type(loss.snapshot)=="table" and tonumber(loss.checkedUnix) then
+  local ago=math.clamp(os.time()-loss.checkedUnix,0,3600)
+  raidProgress.loss={diff=raidProgress.nextDiff,snapshot=loss.snapshot,checkedAt=os.clock()-ago}
+ end
+ raidProgress.samples=Smart.farm.raids
+ apl.previousRaid=nil
+end
+Smart.loadRaid()
 apl.raidProgress = raidProgress
 -- Keep per-stage Story failures on re-executing APL in this game session.
 if type(apl.previousStoryLosses) == "table" then
@@ -668,6 +719,7 @@ function Smart.tickFarm()
  f.at=now
  f.wasInfinite=modeState.cur=="infinite" and f.confirmedInfinite==true
   and not Smart.story.active and not raidProgress.active
+  and not raidProgress.preparing and not raidProgress.needsLeave and not f.infPaused
 end
 function Smart.infRate()
  Smart.tickFarm()
@@ -675,8 +727,56 @@ function Smart.infRate()
  for _,b in pairs(Smart.farm.buckets) do
   sec=sec+b.seconds;gems=gems+b.gems;count=count+b.clears
  end
- if sec<180 or count<3 then return nil,sec,count end
- return gems*3600/sec,sec,count
+ if sec<180 or count<3 then return nil,sec,count,gems end
+ return gems*3600/sec,sec,count,gems
+end
+function Smart.raidRate(diff)
+ local row=Smart.farm.raids[diff]
+ local sec,gems,n=0,0,0
+ for _,sample in ipairs(row and row.samples or {}) do
+  if os.clock()-sample.at<=3600 then
+   sec=sec+sample.seconds;gems=gems+sample.gems;n=n+1
+  end
+ end
+ if n<3 or sec<=0 then return nil,n end
+ return gems*3600/sec,n
+end
+function Smart.endRaid(attempt,won,gems)
+ local r=raidProgress
+ r.active=nil
+ r.needsLeave=true
+ r.pendingSample={diff=attempt.diff,started=attempt.started,won=won,gems=gems}
+ if won then
+  r.bestCleared=math.max(r.bestCleared,attempt.diff)
+  r.nextDiff=r.bestCleared+1
+  r.complete=r.bestCleared>=#(Modules.Raid.Diffs or {})
+  if r.loss and r.loss.diff<=r.bestCleared then r.loss=nil end
+ elseif attempt.diff>r.bestCleared then
+  r.loss={diff=attempt.diff,snapshot=attempt.snapshot,checkedAt=os.clock()}
+  r.nextDiff=r.bestCleared+1
+ else
+  -- A replay loss must not erase the higher challenge or the saved clear.
+  r.farmBackoffUntil=os.clock()+600
+  r.farmMode="infinite"
+ end
+ Smart.saveRaid()
+ Smart.tickFarm()
+end
+function Smart.finishRaidSample()
+ local sample=raidProgress.pendingSample
+ raidProgress.pendingSample=nil
+ if not sample then return end
+ raidProgress.lastReadyAt=os.clock()
+ local gems=tonumber(sample.gems)
+ if not gems or gems<0 or gems>=math.huge then return end
+ local rows=Smart.farm.raids
+ local row=rows[sample.diff]
+ if not row then row={samples={}};rows[sample.diff]=row end
+ row.samples[#row.samples+1]={gems=gems,seconds=math.max(1,os.clock()-sample.started),win=sample.won,at=os.clock()}
+ while #row.samples>5 do table.remove(row.samples,1) end
+ local rate,n=Smart.raidRate(sample.diff)
+ log("raid sample",sample.diff,"gems",gems,"seconds",math.floor(row.samples[#row.samples].seconds),
+  "gems/h",rate and math.floor(rate) or ("sampling "..n.."/3"))
 end
 function Smart.recordReplay(attempt,payload)
  if attempt.kind~="gear" and attempt.kind~="gems" then return end
@@ -752,7 +852,8 @@ local function onBattleEvent(event, payload)
   Smart.tickFarm()
  elseif event == "cleared" then
   if type(payload)=="table" and modeState.cur=="infinite" and Smart.farm.confirmedInfinite
-   and not Smart.story.active and not raidProgress.active and not payload.secret and not payload.run then
+   and not Smart.story.active and not raidProgress.active and not raidProgress.preparing
+   and not raidProgress.needsLeave and not Smart.farm.infPaused and not payload.secret and not payload.run then
    local special=false
    for k in pairs(MODE_MAP) do if payload[k] then special=true;break end end
    local gems=tonumber(payload.gems)
@@ -787,25 +888,20 @@ local function onBattleEvent(event, payload)
 			modeState.expire = os.clock() + 5
 		end
 	elseif event == "raidend" then
-		local attempt = raidProgress.active
-		if attempt and type(payload) == "table" and (not payload.boss or payload.boss == attempt.boss) then
-			local won = payload.result == "win" or payload.win == true
-			local known = payload.result ~= nil or payload.win ~= nil
-			if known then
-				raidProgress.active = nil
-				raidProgress.needsLeave = true
-				if won then
-					raidProgress.loss = nil
-					raidProgress.nextDiff = attempt.diff + 1
-					raidProgress.complete = raidProgress.nextDiff > #(Modules.Raid.Diffs or {})
-				else
-					raidProgress.loss = { diff = attempt.diff, snapshot = attempt.snapshot, checkedAt = os.clock() }
-				end
-				log("raid", won and "won" or "lost", attempt.diff)
-			end
-		end
-		modeState.expire = os.clock() + 5
-	end
+  local attempt=raidProgress.active
+  if attempt and type(payload)=="table" and payload.boss==attempt.boss and
+   (payload.diff==nil or tonumber(payload.diff)==attempt.diff) then
+   local won=payload.result=="win" or payload.win==true
+   local known=payload.result~=nil or payload.win~=nil
+   if known then
+    local gems=tonumber(payload.gems)
+    if not won and gems==nil then gems=0 end
+    Smart.endRaid(attempt,won,gems)
+    log("raid",won and "won" or "lost",attempt.diff)
+   end
+  end
+  modeState.expire=os.clock()+5
+ end
 end
 
 local battleRemote = Remotes:FindFirstChild("Battle")
@@ -892,6 +988,7 @@ local function syncSettings(data)
 	if isEnabled("Story") and (data.storyAuto == true or data.storyAuto == "repeat") then
 		fireRemote("Setting", "storyAuto", false)
 	end
+ if isEnabled("Raid") and data.raidAuto==true then fireRemote("Setting","raidAuto",false) end
 	if isEnabled("Boss Rush") and data.opts and data.opts.rushAuto ~= true then
 		fireRemote("Setting", "opt", { "rushAuto", true })
 	end
@@ -1507,8 +1604,11 @@ local function refreshMetaPanel(data)
 		end
 	end
 	if not goal then phase, goal = "COMPLETE", "All 8 found: summon for stars / improve builds" end
-	local diffId = raidProgress.nextDiff
-	local diff = Modules.Raid.Diffs and Modules.Raid.Diffs[diffId]
+ local diffId=raidProgress.active and raidProgress.active.diff or raidProgress.nextDiff
+ if not raidProgress.active and (raidProgress.complete or (raidProgress.loss and raidProgress.farmMode=="raid")) then
+  diffId=raidProgress.bestCleared
+ end
+ local diff=Modules.Raid.Diffs and Modules.Raid.Diffs[diffId]
 	local bossKey = Modules.Raid.BossKey
 	local boss = Modules.Raid.Bosses and Modules.Raid.Bosses[bossKey]
 	local bossName = (bossKey == "raid_gun" and "Gun Devil Raid") or (type(boss) == "table" and boss.name) or "Raid"
@@ -1516,16 +1616,17 @@ local function refreshMetaPanel(data)
 	local modeNames = { infinite = "FARMING / INFINITE", story = "STORY", rush = "BOSS RUSH",
 		worldboss = "WORLD BOSS", raid = "RAID", unknown = "LOADING" }
 	raidModeText.Text = modeNames[modeState.cur] or string.upper(tostring(modeState.cur))
-	if raidProgress.loss then
-		phase = "RAID " .. tostring(diffId) .. " / FARM"
-		goal = "Improve Raid team: stars / traits / gear"
-	elseif raidProgress.active then
-		raidModeText.Text = "RAID IN PROGRESS"
-		phase, goal = "RAID", "Fighting difficulty " .. tostring(diffId)
-	elseif readyRaid(found) and not raidProgress.complete and phase == "COMPLETE" then
-		phase, goal = "RAID", "Prepare difficulty " .. tostring(diffId)
-	end
-	if raidProgress.complete then raidTitle.Text = "RAID PROGRESSION / CLEARED" else raidTitle.Text = "RAID PROGRESSION" end
+ if raidProgress.active then
+  raidModeText.Text="RAID IN PROGRESS"
+  phase,goal="RAID","Fighting difficulty "..tostring(diffId)
+ elseif raidProgress.loss then
+  phase="RAID / FARM"
+  goal="Improve team · retry "..tostring(raidProgress.nextDiff)
+ elseif readyRaid(found) and not raidProgress.complete and phase=="COMPLETE" then
+  phase,goal="RAID","Prepare difficulty "..tostring(diffId)
+ end
+ local cleared=Modules.Raid.Diffs and Modules.Raid.Diffs[raidProgress.bestCleared]
+ raidTitle.Text="RAID PROGRESSION"..(cleared and (" / "..tostring(cleared.name).." CLEARED") or "")
  if (phase=="COLLECT" or phase=="COMPLETE") and Smart.story.active then
   local a=Smart.story.active
   phase="STORY"
@@ -1945,6 +2046,11 @@ local function syncGearForTeam(data)
 	end
 	curData = activeGearData(expected)
 	if not curData or hasBenchGear(curData, active) then return nil end
+ for _,uid in ipairs(expected) do
+  for slot=1,gearSlots do
+   if ((curData.equip[uid] or {})[slot] or "")~=(desired[uid][slot] or "") then return nil end
+  end
+ end
 	gearState.lastTeam = expected
 	return curData
 end
@@ -2739,53 +2845,134 @@ local function improvedTeam(old, current)
 	end
 	return improved
 end
+-- Decide after each result: challenge the next difficulty first; after a
+-- failure, compare the highest confirmed clear with actual Infinite income.
+function Smart.raidChoice(data,lineup)
+ local r=raidProgress
+ local max=#(Modules.Raid.Diffs or {})
+ if max==0 then return nil end
+ r.nextDiff=r.bestCleared+1
+ if r.nextDiff<=max then
+  if not r.loss then return r.nextDiff,"challenge" end
+  if os.clock()-r.loss.checkedAt>=3600 then
+   -- Preview the raid lineup with planned gear without actually changing team.
+   local preview=setmetatable({team=lineup},{__index=data})
+   if isEnabled("Gear") and Modules.Equip and type(data.gear)=="table" and type(data.equip)=="table" then
+    preview.equip=GearBuild.plan(preview,gearSlotsCount())
+   end
+   if improvedTeam(r.loss.snapshot,raidSnapshot(preview,lineup)) then
+    return r.nextDiff,"challenge"
+   end
+   r.loss.checkedAt=os.clock()
+   Smart.saveRaid()
+  end
+ end
+ if r.bestCleared<1 or not isEnabled("Farm Efficiency") or os.clock()<(r.farmBackoffUntil or 0) then
+  r.samplingInfinite=false
+  return nil
+ end
+ local inf,sec,clears,gems=Smart.infRate()
+ -- If waves are very slow, five minutes of actual time still gives a valid baseline.
+ if not inf and sec>=300 then inf=(gems or 0)*3600/sec end
+ if not inf then r.samplingInfinite=true;return nil end
+ r.samplingInfinite=false
+ local rate,n=Smart.raidRate(r.bestCleared)
+ if not rate then
+  -- Use actual reward samples, never a guessed 600/1500 reward. Bound probes
+  -- if the reward event is missing or a server refuses the start.
+  if r.probeDiff~=r.bestCleared or os.clock()-(r.probeAt or 0)>=600 then
+   r.probeDiff=r.bestCleared;r.probeAt=os.clock();r.probes=0
+  end
+  if (r.probes or 0)<3 then return r.bestCleared,"sample" end
+  return nil
+ end
+ -- Once all challenges are cleared, keep the existing optional Story-replay
+ -- optimizer in the comparison too. After a challenge loss, only compare Raid/Infinite.
+ if not r.loss and isEnabled("Story") and os.clock()>=(Smart.farm.nextReplayAt or 0)
+  and not isInLossBackoff("story") then
+  local normal=setmetatable({team=selectMetaTeam(data,false)},{__index=data})
+  if isEnabled("Gear") and Modules.Equip and type(data.gear)=="table" and type(data.equip)=="table" then
+   normal.equip=GearBuild.plan(normal,gearSlotsCount())
+  end
+  local _,storyRate=Smart.bestReplay(normal,true)
+  if storyRate and storyRate>math.max(rate,inf)*1.15 then return nil end
+ end
+ if r.farmMode=="raid" then
+  if inf>rate*1.10 then return nil end
+ elseif rate<=inf*1.10 then return nil end
+ return r.bestCleared,"farm"
+end
 local function tryRaid(data)
-	if raidProgress.complete or raidProgress.active then return false end
-	local found = targetRoster(data)
-	if not readyRaid(found) then return false end
-	local diff = raidProgress.nextDiff
-	if not (Modules.Raid.Diffs and Modules.Raid.Diffs[diff]) then raidProgress.complete = true; return false end
-	local lineup = selectMetaTeam(data, true)
-	local loss = raidProgress.loss
-	if loss and os.clock() - loss.checkedAt < 3600 then return false end
-	if not cooldownReady("raidStart", 60) then return false end
-	-- Equip and verify exact four target heroes and positions before creating a raid.
-	if not sameTeam(data.team or {}, lineup) then
-		if not applyBestTeam(data, true) then return false end
-		task.wait(1)
-		data = getData()
-		if not data or not sameTeam(data.team or {}, lineup) then return false end
-	end
-	-- Bench fighters are now ungeared during normal farming. Gear the verified
-	-- raid lineup first, then compare its fully equipped snapshot with the loss.
-	if isEnabled("Gear") then
-		data = syncGearForTeam(data)
-		if not data or not sameTeam(data.team or {}, lineup) then return false end
-	end
-	local snapshot = raidSnapshot(data, lineup)
-	if loss then
-		loss.checkedAt = os.clock()
-		if not improvedTeam(loss.snapshot, snapshot) then return false end
-	end
-	local boss = Modules.Raid.BossKey
-	if not boss then return false end
-	local createRes = invokeRemote("Raid", "create", diff, boss)
-	if not (createRes and createRes.ok) then return false end
-	task.wait(1)
-	if not apl.alive then invokeRemote("Raid", "leave"); return false end
-	-- Capture the exact team before starting; event handler stores it on loss.
-	local attempt = { diff = diff, boss = boss, snapshot = snapshot, started = os.clock() }
-	raidProgress.active = attempt
-	local startRes = invokeRemote("Raid", "start")
-	if startRes and startRes.ok then
-		raidProgress.loss = nil
-		setMode("raid", 20)
-		log("raid started:", boss, "difficulty", diff)
-		return true
-	end
-	raidProgress.active = nil
-	invokeRemote("Raid", "leave")
-	return false
+ local r=raidProgress
+ if r.active or r.needsLeave then return false end
+ local found=targetRoster(data)
+ if not readyRaid(found) then r.farmMode="infinite";r.lastReadyAt=nil;r.samplingInfinite=false;return false end
+ if data.raidAuto==true then
+  fireRemote("Setting","raidAuto",false);r.farmMode="infinite";r.lastReadyAt=nil;return false
+ end
+ local lineup=selectMetaTeam(data,true)
+ local diff,kind=Smart.raidChoice(data,lineup)
+ if not diff then r.farmMode="infinite";r.lastReadyAt=nil;return false end
+ if not cooldownReady("raidStart",15) then
+  -- Retain the chosen raid lineup while waiting; no wasted equipment swaps.
+  return r.farmMode=="raid"
+ end
+ -- Include any gap between leaving one raid and entering the next.
+ local started=(r.farmMode=="raid" and r.lastReadyAt) or os.clock()
+ r.lastReadyAt=nil
+ r.preparing=true
+ r.farmMode="raid"
+ Smart.farm.infPaused=true
+ Smart.tickFarm()
+ local function abort()
+  r.preparing=false
+  r.farmMode="infinite"
+  r.lastReadyAt=nil
+  Smart.tickFarm()
+  return false
+ end
+ if not sameTeam(data.team or {},lineup) then
+  if not applyBestTeam(data,true) then return abort() end
+  local verified
+  for _=1,12 do
+   if not apl.alive then return abort() end
+   local live=getData()
+   if live and sameTeam(live.team or {},lineup) then verified=live;break end
+   task.wait(.25)
+  end
+  if not verified then return abort() end
+  data=verified
+ end
+ if isEnabled("Gear") then
+  data=syncGearForTeam(data)
+  if not data or not sameTeam(data.team or {},lineup) then return abort() end
+ end
+ local snapshot=raidSnapshot(data,lineup)
+ if kind=="challenge" and r.loss then
+  if not improvedTeam(r.loss.snapshot,snapshot) then
+   r.loss.checkedAt=os.clock();Smart.saveRaid();return abort()
+  end
+ end
+ local boss=Modules.Raid.BossKey
+ if not boss then return abort() end
+ if kind=="sample" then r.probes=(r.probes or 0)+1 end
+ local createRes=invokeRemote("Raid","create",diff,boss)
+ if not (createRes and createRes.ok) then return abort() end
+ task.wait(1)
+ if not apl.alive then invokeRemote("Raid","leave");return abort() end
+ local attempt={diff=diff,boss=boss,snapshot=snapshot,started=started,kind=kind}
+ r.active=attempt
+ r.preparing=false
+ local startRes=invokeRemote("Raid","start")
+ if startRes and startRes.ok then
+  -- Keep any higher-level loss while farming a lower difficulty.
+  if r.active==attempt then setMode("raid",20) end
+  log("raid started:",boss,"difficulty",diff,kind)
+  return true
+ end
+ if r.active==attempt then r.active=nil end
+ r.needsLeave=true
+ return abort()
 end
 local function runModes(data)
  if Smart.story.active and os.clock()-Smart.story.active.started>MODE_TIMEOUTS.story then
@@ -2797,9 +2984,7 @@ local function runModes(data)
  -- Never change team mid-raid. Treat missing end event as an unknown loss after timeout.
 	if raidProgress.active and os.clock() - raidProgress.active.started > MODE_TIMEOUTS.raid then
 		local attempt = raidProgress.active
-		raidProgress.loss = { diff = attempt.diff, snapshot = attempt.snapshot, checkedAt = os.clock() }
-		raidProgress.active = nil
-		raidProgress.needsLeave = true
+  Smart.endRaid(attempt,false,0)
 	end
 	if storyNeedsLeave and modeState.cur == "infinite" then
 		storyNeedsLeave = false
@@ -2816,23 +3001,36 @@ local function runModes(data)
 	if raidProgress.needsLeave then
 		local res = invokeRemote("Raid", "leave")
 		if not (res and res.ok) and modeState.cur ~= "infinite" then return end
-		raidProgress.needsLeave = false
-		modeState.cur = "infinite"
-		task.wait(1)
-		data = getData() or data
-	end
-	if isEnabled("Raid") and tryRaid(data) then return end
-	-- During loss recovery, return to normal progression/farming, not other raids.
-	if isEnabled("Best Team") then
-		applyBestTeam(getData() or data, false)
-		task.wait(1)
-	end
-	local cur = getData() or data
-	if isEnabled("Gear") then
-		cur = ensureTeamGear(cur)
-		if not cur then return end
-	end
-	if isEnabled("Story") and tryStory(cur) then return end
+  raidProgress.needsLeave=false
+  modeState.cur="infinite"
+  task.wait(1)
+  data=getData() or data
+  Smart.finishRaidSample()
+ end
+ if isEnabled("Raid") and tryRaid(data) then return end
+ if not isEnabled("Raid") then raidProgress.farmMode="infinite";raidProgress.lastReadyAt=nil;raidProgress.samplingInfinite=false end
+ if raidProgress.needsLeave then return end
+ -- Restore the ordinary team and fully acknowledged gear before measuring Infinite.
+ local cur=getData() or data
+ if isEnabled("Best Team") then
+  local expected=selectMetaTeam(cur,false)
+  if #expected>0 and not sameTeam(cur.team or {},expected) then
+   Smart.farm.infPaused=true;Smart.tickFarm()
+   if not applyBestTeam(cur,false) then return end
+   task.wait(1)
+   cur=getData()
+   if not cur or not sameTeam(cur.team or {},expected) then return end
+  end
+ end
+ if isEnabled("Gear") then
+  cur=ensureTeamGear(cur)
+  if not cur then return end
+ end
+ Smart.farm.infPaused=false
+ Smart.tickFarm()
+ -- Obtain a fair Infinite baseline before optional Story/gear replays.
+ if raidProgress.samplingInfinite and isEnabled("Raid") and isEnabled("Farm Efficiency") then return end
+ if isEnabled("Story") and tryStory(cur) then return end
 	if GearBuild.tryFarm(cur) then return end
 	if raidProgress.loss then return end
 	if isEnabled("World Boss") and tryWorldBoss() then return end
@@ -2878,7 +3076,8 @@ while apl.alive do
 		if isEnabled("Guild") and cooldownReady("guild", 300) then
 			runChecked("autoGuild", autoGuild, getData() or data)
 		end
-		if isEnabled("Best Team") and isIdle() and not raidProgress.needsLeave and cooldownReady("team", TIMINGS.TeamEvery) then
+		if isEnabled("Best Team") and isIdle() and not raidProgress.needsLeave
+   and raidProgress.farmMode~="raid" and not raidProgress.preparing and cooldownReady("team", TIMINGS.TeamEvery) then
 			runChecked("applyBestTeam", applyBestTeam, getData() or data)
 			if isEnabled("Gear") and canManageGear() then
 				task.wait(1)
