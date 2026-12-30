@@ -9,7 +9,7 @@ local statusGui, statusText, goalTitle, goalText, metricsText, stopButton
 local running = true
 local stopCurrent
 local Smart = {
- ui = {},
+ summon = {},
  story = {losses = {}, active = nil, goal = nil},
  farm = {buckets = {}, replays = {}, nextReplayAt = 0},
 }
@@ -58,7 +58,7 @@ local WHITE = Color3.fromRGB(245, 245, 245)
 local BLACK = Color3.fromRGB(17, 17, 17)
 local GREY = Color3.fromRGB(161, 161, 161)
 local EDGE = Color3.fromRGB(56, 56, 56)
-local HEIGHT, HEADER = 480, 43
+local HEIGHT, HEADER = 392, 43
 local panel = Instance.new("Frame")
 panel.AnchorPoint = Vector2.new(0.5, 0)
 panel.Position = UDim2.new(0.5, 0, 0, 12)
@@ -238,23 +238,15 @@ local timerValue = makeLabel(content, 12, 294, 20, 13, WHITE)
 timerValue.TextXAlignment = Enum.TextXAlignment.Right
 timerValue.Font = Enum.Font.GothamBold
 timerValue.Text = "—"
-lineAt(content, 319)
-Smart.ui.story = makeLabel(content, 12, 323, 25, 11, WHITE)
-Smart.ui.story.Text = "STORY | Waiting for data"
-Smart.ui.resource = makeLabel(content, 12, 350, 25, 11, WHITE)
-Smart.ui.resource.Text = "RESOURCE | Waiting for data"
-Smart.ui.farm = makeLabel(content, 12, 377, 25, 11, WHITE)
-Smart.ui.farm.Text = "FARM | Measuring rewards"
-lineAt(content, 404)
-metricsText = makeLabel(content, 12, 407, 17, 11, GREY)
+metricsText = makeLabel(content, 12, 318, 17, 11, GREY)
 metricsText.Size = UDim2.new(1, -84, 0, 17)
 metricsText.Text = "Gems —"
-statusText = makeLabel(content, 12, 424, 12, 10, GREY)
+statusText = makeLabel(content, 12, 335, 12, 10, GREY)
 statusText.Size = UDim2.new(1, -84, 0, 12)
 statusText.TextWrapped = false
 statusText.TextTruncate = Enum.TextTruncate.AtEnd
 statusText.Text = "Loading..."
-stopButton = makeButton(content, "STOP", UDim2.new(1, -65, 0, 407), UDim2.fromOffset(53, 24))
+stopButton = makeButton(content, "STOP", UDim2.new(1, -65, 0, 318), UDim2.fromOffset(53, 24))
 stopButton.Activated:Connect(function()
 	running = false
 	if stopCurrent then stopCurrent() end
@@ -1108,46 +1100,110 @@ local function awakenReserve(data)
 	end
 	return math.max(amount, tonumber(config.GemReserve) or 0)
 end
-local function rollBanner(isFree)
-	-- The standard banner is explicitly "normal", regardless of UI selection.
-	local ok, featured = pcall(Modules.Banner.FeaturedNow)
-	if not ok then return nil end
-	if isFree then return invokeRemote("Roll", 10, nil, "free", featured, nil) end
-	return invokeRemote("Roll", 10, nil, nil, featured, "normal")
+
+-- The standard banner uses the same Mythic pity across normal and free pulls.
+-- Data fields: Defs.PityOf(data) / data.pity.mythic; standard guarantee 5000.
+-- Verified catalog keys: "tempest" (Storm Slime -> Demon Lord of the Storm)
+-- and "flamemask" (Masked Flame Swordswoman -> Flame Unmasked).
+function Smart.readPity(data)
+ if type(data)~="table" or type(data.pity)~="table" then return nil end
+ if data.pity.mythic~=nil then
+  local raw=tonumber(data.pity.mythic)
+  if not raw or raw~=raw or raw<0 or raw>=math.huge then return nil end
+ end
+ local ok,pity=pcall(Modules.Defs.PityOf,data)
+ pity=ok and tonumber(pity) or nil
+ if not pity or pity~=pity or pity<0 or pity>=math.huge then return nil end
+ return math.floor(pity)
+end
+function Smart.featuredTarget(key,data)
+ if key=="tempest" then return "Demon Lord" end
+ if key=="flamemask" then return "Flame Unmasked" end
+ local ix=type(key)=="string" and targetIndex(data,key) or nil
+ if ix==5 then return "Demon Lord" end
+ if ix==6 then return "Flame Unmasked" end
+ return nil
+end
+function Smart.summonGate(data)
+ local pity=Smart.readPity(data)
+ if not pity then return false,nil,nil,"Pity unavailable" end
+ -- Never send another pull on a stale client snapshot after a successful roll.
+ local pending=Smart.summon.pending
+ if pending then
+  local rolls=tonumber(data.rolls)
+  if pity~=pending.pity or (pending.pity<10 and rolls and pending.rolls and rolls>pending.rolls) then
+   Smart.summon.pending=nil
+  else return false,pity,nil,"Waiting for updated pity" end
+ end
+ local ok,featured,ends=pcall(Modules.Banner.FeaturedNow)
+ if not ok or type(featured)~="string" or not (Modules.Defs.Chars and Modules.Defs.Chars[featured]) then
+  return false,pity,nil,"Waiting for banner data"
+ end
+ if pity>=4950 then
+  local target=Smart.featuredTarget(featured,data)
+  if not target then return false,pity,featured,"Wait for Demon Lord / Flame Unmasked" end
+  -- FeaturedNow falls back to a catalog entry when the live attribute is
+  -- absent. At protected pity, require the actual server-published banner
+  -- and enough time to avoid sending a pull during the rotation boundary.
+  local attrOk,live,liveEnds=pcall(function()
+   return ReplicatedStorage:GetAttribute("FeaturedMythic"),ReplicatedStorage:GetAttribute("FeaturedEnds")
+  end)
+  local nowOk,now=pcall(Modules.Banner.Now)
+  if not attrOk or live~=featured or type(liveEnds)~="number" or type(ends)~="number"
+   or not nowOk or not tonumber(now) or math.min(liveEnds,ends)-tonumber(now)<=5 then
+   return false,pity,featured,"Waiting for confirmed banner"
+  end
+ end
+ return true,pity,featured,nil
+end
+local function rollBanner(isFree,data)
+ local allowed,pity,featured,reason=Smart.summonGate(data)
+ if not allowed then return nil,reason end
+ local beforeRolls=tonumber(data.rolls)
+ local res
+ -- Keep the existing normal-luck tier. No spending on gold/diamond or Robux.
+ if isFree then res=invokeRemote("Roll",10,nil,"free",featured,nil)
+ else res=invokeRemote("Roll",10,nil,nil,featured,"normal") end
+ if res and res.ok then
+  Smart.summon.pending={pity=pity,rolls=beforeRolls}
+ end
+ return res
 end
 local function autoSummon(data)
-	local okFree, freeLeft = pcall(function()
-		return Modules.Defs.FreeLeft(data, Modules.Banner.Now())
-	end)
-	if okFree and tonumber(freeLeft) and freeLeft <= 0 then
-		local res = rollBanner(true)
-		log("free summon", res and res.ok, res and res.msg)
-		task.wait(2.2)
-	end
-	-- Re-read each time; newly acquired targets immediately increase the reserve.
-	for _ = 1, 5 do
-		if not apl.alive then return end
-		local current = getData()
-		if not current then return end
-		local okCost, cost = pcall(function()
-			return Modules.Defs.SummonCost(current, 10, nil, Modules.Defs.Tier("normal"))
-		end)
-		cost = okCost and tonumber(cost) or nil
-		if not cost or cost <= 0 then return end
-  local budget = Smart.resourceBudget(current, cost)
-  local reserve = budget.awaken + budget.gearReserve
-		if (tonumber(current.gems) or 0) - reserve < cost then return end
-		-- Awaken eligible pool units before any further paid rolls.
-		for _, hero in pairs(targetRoster(current)) do
-			if not hero.evolved then
-				local ok, can = pcall(Modules.Defs.CanAwaken, current, hero.k)
-				if ok and can then return end
-			end
-		end
-		local res = rollBanner(false)
-		if not (res and res.ok) then log("summon stopped", res and res.msg) return end
-		task.wait(2.2)
-	end
+ -- Free pulls can also consume the shared guarantee; check before both paths.
+ local current=getData() or data
+ if not Smart.summonGate(current) then return end
+ local okFree,freeLeft=pcall(function()
+  return Modules.Defs.FreeLeft(current,Modules.Banner.Now())
+ end)
+ if okFree and tonumber(freeLeft) and freeLeft<=0 then
+  local res=rollBanner(true,current)
+  if not (res and res.ok) then return end
+  log("free summon",res.ok,res.msg)
+  task.wait(2.2)
+ end
+ for _=1,5 do
+  if not apl.alive then return end
+  current=getData()
+  if not current or not Smart.summonGate(current) then return end
+  local okCost,cost=pcall(function()
+   return Modules.Defs.SummonCost(current,10,nil,Modules.Defs.Tier("normal"))
+  end)
+  cost=okCost and tonumber(cost) or nil
+  if not cost or cost<=0 then return end
+  local budget=Smart.resourceBudget(current,cost)
+  local reserve=budget.awaken+budget.gearReserve
+  if (tonumber(current.gems) or 0)-reserve<cost then return end
+  for _,hero in pairs(targetRoster(current)) do
+   if not hero.evolved then
+    local ok,can=pcall(Modules.Defs.CanAwaken,current,hero.k)
+    if ok and can then return end
+   end
+  end
+  local res=rollBanner(false,current)
+  if not (res and res.ok) then return end
+  task.wait(2.2)
+ end
 end
 local function levelOf(data, uid)
 	local ok, lv = pcall(Modules.Defs.LevelOf, data, uid)
@@ -1439,6 +1495,17 @@ local function refreshMetaPanel(data)
   phase="STORY"
   goal=a.name and ("Farm "..a.name) or ("Clear stage "..a.stage.." / D"..a.diff)
  end
+
+ if isEnabled("Summon") and (phase=="COLLECT" or phase=="COMPLETE") then
+  local allowed,pity,featured,reason=Smart.summonGate(data)
+  if pity and pity>=4950 then
+   phase=allowed and "PITY / READY" or "PITY / WAIT"
+   goal=tostring(pity).."/5000 · "..(allowed and ("Summon "..(Smart.featuredTarget(featured,data) or "target")) or (reason or "Waiting"))
+  elseif not pity then
+   phase="PITY / CHECK"
+   goal="Waiting for pity data"
+  end
+ end
  goalTitle.Text = "NEXT GOAL  |  " .. phase
 	goalText.Text = goal
 	-- Same visual ordering as the reference: back L, back R, front R, front L.
@@ -1448,7 +1515,6 @@ local function refreshMetaPanel(data)
 	for i = 1, 4 do updateHeroCard(heroCards[i], data, (data.team or {})[order[i]]) end
 	metricsText.Text = "Pool " .. count .. "/8   |   Gems " .. tostring(data.gems or 0)
 	updateRaidTimer()
-	Smart.refreshPanel(data)
 end
 
 -- UI-only timer: does not start battles or alter farming/check intervals.
@@ -2387,39 +2453,6 @@ function Smart.tryEfficiency(data)
  if not inf or not rate or not row or rate<=inf*1.15 then return false end
  Smart.farm.nextReplayAt=os.clock()+600
  return Smart.startStory(data,{stage=row.stage,diff=row.diff},"gems")
-end
-function Smart.number(n)
- n=tonumber(n)
- if not n or n>=math.huge or n~=n then return "—" end
- if n>=1000000 then return string.format("%.1fM",n/1000000) end
- if n>=1000 then return string.format("%.1fK",n/1000) end
- return tostring(math.floor(n+.5))
-end
-function Smart.refreshPanel(data)
- local story=Smart.story.active or Smart.story.goal
- if not isEnabled("Story") then Smart.ui.story.Text="STORY | Disabled"
- elseif Smart.story.active then
-  local a=Smart.story.active
-  Smart.ui.story.Text="STORY | "..string.upper(a.kind).." "..a.stage.." / D"..a.diff
-   ..(a.name and (" · "..a.name) or "")
- elseif story then
-  local power=teamPower(data)
-  local needed=story.need
-  local state=story.retry and "Retry at " or "Need "
-  Smart.ui.story.Text="STORY | "..story.stage.." / D"..story.diff.." · "
-   ..state..Smart.number(needed).." ("..Smart.number(power)..")"
- else Smart.ui.story.Text="STORY | No unlocked target / checking" end
- local b=Smart.resourceBudget(data)
- local nextText=b.awaken>0 and "Awaken first"
-  or (b.gearReserve>0 and b.nextGear and ("Next: "..b.nextGear.name.." +"..(b.nextGear.level+1)))
-  or (b.missing>0 and ("Collect "..b.missing.." target(s)") or "Summon for stars")
- Smart.ui.resource.Text="RESOURCE | Evo "..Smart.number(b.awaken).." · Gear "
-  ..Smart.number(b.gearReserve).." · Free "..Smart.number(b.free).."\n"..nextText
- local inf=Smart.infRate()
- local _,best=Smart.bestReplay(nil,false)
- Smart.ui.farm.Text="FARM | INF "..(inf and Smart.number(inf).."/h" or "measuring")
-  .." · STORY "..(best and Smart.number(best).."/h" or "measuring")
- if not isEnabled("Farm Efficiency") then Smart.ui.farm.Text=Smart.ui.farm.Text.." · Auto OFF" end
 end
 
 local function tryBossRush(data)
