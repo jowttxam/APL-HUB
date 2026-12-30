@@ -311,6 +311,7 @@ local DEFAULT_CONFIG = {
 		["Raid"] = true,
 		["World Boss"] = true,
 		["Pets"] = true,
+		["Auto Taiyaki"] = true,
 		["Gear"] = true,
 		["Upgrade Gear"] = true,
 		["Reforge Gear"] = true,
@@ -436,6 +437,8 @@ local modulePaths = {
 	Crests = {"Shared", "Crests"},
 	Rush = {"Shared", "BossRush"},
 	Pets = {"Shared", "Pets"},
+	Ramen = {"Shared", "Ramen"},
+	KitchenState = {"Client", "State"},
 }
 local missing = {}
 local disabledFeatures = {}
@@ -448,6 +451,10 @@ local function unavailable(label, reason)
 		config.Todo["Gear"] = false
 		table.insert(disabledFeatures, "Gear (catalog unavailable)")
 		report("SKIP", "Gear disabled: " .. reason)
+	elseif label == "Ramen" or label == "KitchenState" then
+		config.Todo["Auto Taiyaki"] = false
+		table.insert(disabledFeatures, "Auto Taiyaki")
+		report("SKIP", "Auto Taiyaki disabled: " .. reason)
 	elseif label == "Banner" then
 		config.Todo["Summon"] = false
 		table.insert(disabledFeatures, "Summon")
@@ -2133,6 +2140,76 @@ local function autoGear(data)
 	return true
 end
 
+-- Kitchen: use the same recipe limits and data source as the in-game UI.
+function Smart.autoTaiyaki()
+    local kitchen, state = Modules.Ramen, Modules.KitchenState
+    local id = "taiyaki"
+    if not kitchen or not state or not kitchen.MealById or not kitchen.MealById[id] then return end
+    if type(state.IsLoaded) ~= "function" or not state.IsLoaded() then return end
+    local duration, maxTime = tonumber(kitchen.Duration), tonumber(kitchen.MaxTime)
+    if not duration or not maxTime or duration <= 0 or maxTime < duration then return end
+    local function peek()
+        local d = state.Peek()
+        if type(d) == "table" and type(d.ingr) == "table" and type(d.foods) == "table" then return d end
+    end
+    -- Require the replicated inventory to acknowledge each action before issuing another.
+    local function awaitChange(predicate)
+        for _ = 1, 10 do
+            if not apl.alive then return nil end
+            local d = peek()
+            if d and predicate(d) then return d end
+            task.wait(0.25)
+        end
+        return nil
+    end
+    local data = peek()
+    if not data or not apl.alive then return end
+    local count = math.floor(tonumber(kitchen.MaxCook(data, id)) or 0)
+    if count > 0 then
+        local before = kitchen.Food(data, id)
+        local result = invokeRemote("Ramen", "cook", id, count)
+        if result and result.ok then
+            log("cooked", count, "Taiyaki")
+            data = awaitChange(function(d) return kitchen.Food(d, id) > before end)
+            if not data then return end
+        else
+            data = peek()
+            if not data then return end
+        end
+    end
+
+    -- Each serving adds an hour. Use only whole servings that fit in the cap.
+    -- Taiyaki supersedes other food buffs, as requested; no other recipe is used.
+    local maxServings = math.ceil(maxTime / duration)
+    local eaten = 0
+    for _ = 1, maxServings do
+        if not apl.alive then break end
+        local meal, left = kitchen.Meal(data)
+        local same = meal and meal.id == id
+        local timeLeft = same and (tonumber(left) or 0) or 0
+        local before = kitchen.Food(data, id)
+        if before < 1 or maxTime - timeLeft < duration then break end
+        local replace = meal ~= nil and meal.id ~= id
+        local result = invokeRemote("Ramen", "eat", id, replace)
+        if not (result and result.ok) then break end
+        eaten = eaten + 1
+        data = awaitChange(function(d)
+            local current, remaining = kitchen.Meal(d)
+            return current and current.id == id and kitchen.Food(d, id) < before
+                and (tonumber(remaining) or 0) > timeLeft
+        end)
+        if not data then break end
+    end
+    if eaten > 0 then
+        local meal, left = kitchen.Meal(data or peek())
+        if meal and meal.id == id then
+            log("Taiyaki", "+" .. tostring(eaten) .. " serving(s)", "buff " .. kitchen.TimeText(left))
+        else
+            log("Taiyaki", "+" .. tostring(eaten) .. " serving(s)")
+        end
+    end
+end
+
 local function autoPets(data)
 	local curData = data
 	for kind in pairs(Modules.Pets.EggKind or { pet = true }) do
@@ -2641,6 +2718,9 @@ while apl.alive do
 		end
 		if cooldownReady("codes", 60) then
 			runChecked("redeemCodes", redeemCodes, getData() or data)
+		end
+		if isEnabled("Auto Taiyaki") and cooldownReady("taiyaki", 30) then
+			runChecked("autoTaiyaki", Smart.autoTaiyaki)
 		end
 		if not raidProgress.active and isEnabled("Upgrade Heroes") and cooldownReady("heroes", 30) then
 			runChecked("upgradeHeroes", upgradeHeroes, getData() or data)
