@@ -2297,6 +2297,58 @@ function Smart.autoTaiyaki()
     end
 end
 
+-- Pet progression from the supplied guide (one equipped pet, including Beasts).
+-- A higher star count always wins over shiny/roll quality for the same species.
+Smart.petGuide = {
+ pet_monkey=1,
+ pet_bj_slug=2, pet_bj_horse=2,
+ pet_bj_ten=3, aurora_wolf=3,
+ pet_dragon=4, frost_chimera=4,
+}
+function Smart.choosePet(data)
+ if type(data)~="table" or type(data.petBag)~="table" then return nil end
+ local pets=Modules.Pets
+ local bySpecies={}
+ local function better(a,b,guide)
+  if not b then return true end
+  if guide and a.tier~=b.tier then return a.tier>b.tier end
+  if not guide and a.rarity~=b.rarity then return a.rarity>b.rarity end
+  if a.stars~=b.stars then return a.stars>b.stars end
+  if a.shiny~=b.shiny then return a.shiny end
+  if a.quality~=b.quality then return a.quality>b.quality end
+  -- Prefer the already equipped copy on a tie. Stable ID as final tie-break.
+  if a.id==data.petId then return b.id~=data.petId end
+  if b.id==data.petId then return false end
+  return a.id<b.id
+ end
+ for pid,pet in pairs(data.petBag) do
+  if type(pid)=="string" and type(pet)=="table" and type(pet.k)=="string" then
+   local okDef,def=pcall(pets.Def,pet.k)
+   if okDef and type(def)=="table" and tonumber(def.rarity) then
+    local okQ,q=pcall(pets.Quality,pet.k,pet.s)
+    local row={id=pid,key=pet.k,name=def.name or pet.k,tier=Smart.petGuide[pet.k] or 0,
+     rarity=tonumber(def.rarity),stars=math.max(0,math.floor(tonumber(pet.st) or 0)),
+     shiny=pet.sh~=nil,quality=(okQ and tonumber(q)) or 0}
+    if better(row,bySpecies[pet.k],false) then bySpecies[pet.k]=row end
+   end
+  end
+ end
+ local guided,fallback
+ for _,row in pairs(bySpecies) do
+  if row.tier>0 and better(row,guided,true) then guided=row end
+  if better(row,fallback,false) then fallback=row end
+ end
+ local best=guided or fallback
+ -- Don't downgrade an already equipped rarer, non-guide species just to
+ -- jump back to the beginning of the guide. Its higher-star duplicate can still win.
+ local current=data.petBag[data.petId or ""]
+ local currentBest=type(current)=="table" and bySpecies[current.k] or nil
+ if guided and currentBest and currentBest.tier==0 and currentBest.rarity>guided.rarity then
+  best=currentBest
+ end
+ return best and best.id,best
+end
+
 local function autoPets(data)
 	local curData = data
 	for kind in pairs(Modules.Pets.EggKind or { pet = true }) do
@@ -2323,27 +2375,23 @@ local function autoPets(data)
 		end
 	end
 
-	local bestScore = -1
-	local bestPetId = nil
-	for pid, pet in pairs(curData.petBag or {}) do
-		local okDef, def = pcall(Modules.Pets.Def, pet.k)
-		if okDef and def and not def.beast then
-			local okQual, qual = pcall(Modules.Pets.Quality, pet.k, pet.s)
-			local score = (def.rarity or 0) * 1000
-				+ (tonumber(pet.st) or 0) * 100
-				+ (pet.sh and 50 or 0)
-				+ ((okQual and tonumber(qual) or 0) * 10)
-			if score > bestScore then
-				bestScore = score
-				bestPetId = pid
-			end
-		end
-	end
-
-	if bestPetId and bestPetId ~= curData.petId then
-		local res = invokeRemote("Pet", "equip", bestPetId)
-		log("pet ->", bestPetId, res and res.ok)
-	end
+	if not apl.alive then return end
+ local bestPetId,best = Smart.choosePet(curData)
+ if bestPetId and bestPetId ~= curData.petId then
+  local res = invokeRemote("Pet", "equip", bestPetId)
+  if not (res and res.ok) then return end
+  log("pet ->",best.name,tostring(best.stars).." stars")
+  -- Update equipped ID before the existing extras routine reads the bag.
+  local confirmed
+  for _=1,10 do
+   if not apl.alive then return end
+   local live=getData()
+   if live and live.petId==bestPetId then confirmed=live;break end
+   task.wait(.25)
+  end
+  if not confirmed then return end
+  curData=confirmed
+ end
 
 	if config.SellSparePets then
 		local okEx, extras = pcall(Modules.Pets.Extras, curData)
