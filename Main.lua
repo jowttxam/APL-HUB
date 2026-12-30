@@ -2,6 +2,126 @@
 -- Revised startup, error reporting, and loop safety.
 -- Requires the matching Roblox project and its own modules/remotes.
 
+-- Temporary food-only mode. Set this flag to false to restore the full APL
+-- workflow below; no full-system code is deleted or changed.
+local FOOD_ONLY = true
+
+local function runFoodOnly()
+ local env=_G
+ if type(getgenv)=="function" then
+  local ok,res=pcall(getgenv)
+  if ok and type(res)=="table" then env=res end
+ end
+ local previous=env.APL
+ if type(previous)=="table" and type(previous.stop)=="function" then
+  pcall(previous.stop)
+ end
+ local apl={alive=true,conns={},foodOnly=true}
+ -- Keep the previous session's progress available when full mode is restored.
+ if type(previous)=="table" then
+  apl.raidProgress=previous.raidProgress
+  apl.smartStory=previous.smartStory
+  apl.bossRushNextAt=previous.bossRushNextAt
+ end
+ function apl.stop() apl.alive=false end
+ env.APL=apl
+
+ -- Only remove our own old GUI. Never create a GUI in this mode.
+ local players=game:GetService("Players")
+ local deadline=os.clock()+15
+ while apl.alive and not players.LocalPlayer and os.clock()<deadline do task.wait(.1) end
+ local player=players.LocalPlayer
+ if not player or not apl.alive then return end
+ local playerGui=player:WaitForChild("PlayerGui",15)
+ if playerGui then
+  local oldGui=playerGui:FindFirstChild("APLStatusDebug")
+  if oldGui then oldGui:Destroy() end
+ end
+ if not game:IsLoaded() then
+  deadline=os.clock()+45
+  while apl.alive and not game:IsLoaded() and os.clock()<deadline do task.wait(.2) end
+ end
+ if not apl.alive or not game:IsLoaded() then return end
+
+ local rs=game:GetService("ReplicatedStorage")
+ local shared=rs:WaitForChild("Shared",15)
+ local client=rs:WaitForChild("Client",15)
+ local remotes=rs:WaitForChild("Remotes",15)
+ local recipeModule=shared and shared:WaitForChild("Ramen",15)
+ local stateModule=client and client:WaitForChild("State",15)
+ local remote=remotes and remotes:WaitForChild("Ramen",15)
+ if not recipeModule or not stateModule or not remote or not remote:IsA("RemoteFunction") then
+  warn("[APL] Food-only: kitchen unavailable")
+  apl.stop()
+  return
+ end
+ local kitchen,state=require(recipeModule),require(stateModule)
+ local id="taiyaki"
+ if not kitchen.MealById or not kitchen.MealById[id] then
+  warn("[APL] Food-only: Taiyaki unavailable")
+  apl.stop()
+  return
+ end
+ local duration,maxTime=tonumber(kitchen.Duration),tonumber(kitchen.MaxTime)
+ if not duration or not maxTime or duration<=0 or maxTime<duration then
+  warn("[APL] Food-only: meal duration unavailable")
+  apl.stop()
+  return
+ end
+ local function peek()
+  if not state.IsLoaded() then return nil end
+  local data=state.Peek()
+  if type(data)=="table" and type(data.foods)=="table" then return data end
+ end
+ local function eatAvailable()
+  local data=peek()
+  if not data then return end
+  local eaten=0
+  for _=1,math.ceil(maxTime/duration) do
+   if not apl.alive then break end
+   local meal,left=kitchen.Meal(data)
+   local remaining=meal and meal.id==id and (tonumber(left) or 0) or 0
+   local count=kitchen.Food(data,id)
+   if count<1 or maxTime-remaining<duration then break end
+
+   -- Sole gameplay action: use one existing Taiyaki serving, never cook.
+   local replace=meal~=nil and meal.id~=id
+   local ok,result=pcall(remote.InvokeServer,remote,"eat",id,replace)
+   if not ok or type(result)~="table" or not result.ok then break end
+   eaten=eaten+1
+   -- Wait for the real inventory/buff update before using another serving.
+   local nextData
+   for _=1,10 do
+    if not apl.alive then break end
+    local live=peek()
+    if live then
+     local current,timeLeft=kitchen.Meal(live)
+     if current and current.id==id and kitchen.Food(live,id)<count
+      and (tonumber(timeLeft) or 0)>remaining then
+      nextData=live;break
+     end
+    end
+    task.wait(.25)
+   end
+   if not nextData then break end
+   data=nextData
+  end
+  if eaten>0 then print("[APL] Food-only: used "..eaten.." Taiyaki") end
+ end
+ print("[APL] FOOD ONLY | Taiyaki use only; GUI and other systems disabled")
+ while apl.alive do
+  local ok,err=pcall(eatAvailable)
+  if not ok then warn("[APL] Food-only: "..tostring(err)) end
+  if apl.alive then task.wait(30) end
+ end
+end
+
+if FOOD_ONLY then
+ local ok,err=pcall(runFoodOnly)
+ if not ok then warn("[APL] Food-only: "..tostring(err)) end
+ return
+end
+
 -- Visual startup diagnostics. Test only in a project you own or are authorized to test.
 local fatalReport
 local function main()
