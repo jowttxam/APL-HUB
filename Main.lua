@@ -309,6 +309,7 @@ local DEFAULT_CONFIG = {
 		["Story"] = true,
 		["Boss Rush"] = true,
 		["Raid"] = true,
+		["Anti AFK"] = true,
 		["World Boss"] = true,
 		["Pets"] = true,
 		["Auto Taiyaki"] = true,
@@ -339,7 +340,7 @@ local TIMINGS = {
 	StoryRetryMultiplier = 1.05, -- require at least 5% more power after a loss
 	LossBackoff = 600,
 	BossRushInterval = 3600,
-	AntiAfkEvery = 90,
+	AntiAfkEvery = 19 * 60, -- act before the 20-minute idle disconnect
 	StatusEvery = 60,
 }
 
@@ -390,6 +391,7 @@ local apl = {
 }
 
 function apl.stop()
+ if Smart.nativeDesired and Smart.setNativeRaid then pcall(Smart.setNativeRaid,false,nil,false) end
 	apl.alive = false
 	for _, conn in ipairs(apl.conns) do
 		pcall(function()
@@ -545,6 +547,52 @@ local function fireRemote(name, ...)
 	if not ok then
 		remoteWarning(name, err)
 	end
+end
+
+-- Use the game's own replicated Auto Raid preference; never assume an
+-- enable/disable request succeeded before issuing a manual Raid start.
+function Smart.setNativeRaid(enabled,data,verify)
+ enabled=enabled==true
+ Smart.nativeDesired=enabled
+ data=data or getData()
+ if data and (data.raidAuto==true)==enabled then return data end
+ fireRemote("Setting","raidAuto",enabled)
+ if not verify then return end
+ for _=1,12 do
+  if not apl.alive then return nil end
+  local live=getData()
+  if live and (live.raidAuto==true)==enabled then return live end
+  task.wait(.2)
+ end
+ return nil
+end
+
+function Smart.installAntiAfk()
+ if not isEnabled("Anti AFK") then return end
+ local last=-math.huge
+ local interval=TIMINGS.AntiAfkEvery
+ local nextTry=-math.huge
+ local warned=false
+ local ok,conn=pcall(function()
+  return LocalPlayer.Idled:Connect(function(idleSeconds)
+   local now=os.clock()
+   if not apl.alive or (tonumber(idleSeconds) or 0)<interval
+    or now-last<interval or now<nextTry then return end
+   nextTry=now+30
+   local success=pcall(function()
+    local virtual=game:GetService("VirtualUser")
+    virtual:CaptureController()
+    virtual:ClickButton2(Vector2.new(0,0))
+   end)
+   if success then last=now
+   elseif not warned then
+    warned=true
+    warn("[APL] Anti AFK input is unavailable in this runtime")
+   end
+  end)
+ end)
+ if ok then table.insert(apl.conns,conn)
+ else warn("[APL] Anti AFK idle signal unavailable") end
 end
 
 local cooldowns = {}
@@ -778,6 +826,44 @@ function Smart.finishRaidSample()
  log("raid sample",sample.diff,"gems",gems,"seconds",math.floor(row.samples[#row.samples].seconds),
   "gems/h",rate and math.floor(rate) or ("sampling "..n.."/3"))
 end
+-- A native repeat is expected only after a real result countdown. Keep the
+-- just-finished sample open until the game actually starts or exits the Raid.
+function Smart.nativeResult(attempt,payload,won)
+ local delay=tonumber(payload.autoIn)
+ if not attempt.native and Smart.nativeDesired~=true and not delay then return end
+ local r=raidProgress
+ local keep=false
+ if attempt.native and won and delay and delay>=0 and delay<120 and Smart.keepNativeRaid then
+  local ok,decision=pcall(Smart.keepNativeRaid,attempt)
+  keep=ok and decision==true
+ end
+ r.awaitNative={boss=attempt.boss,diff=attempt.diff,snapshot=attempt.snapshot,team=attempt.team,
+  continue=keep,earliest=os.clock()+.05,
+  deadline=os.clock()+math.clamp(delay or 0,0,120)+20,nativeUntil=attempt.nativeUntil}
+ if keep then
+  r.needsLeave=false;r.farmMode="raid"
+ else
+  Smart.setNativeRaid(false,nil,false);r.needsLeave=true
+ end
+end
+
+function Smart.nativeStart(payload)
+ local r=raidProgress
+ local w=r.awaitNative
+ if not w or type(payload)~="table" or payload.state~="fight" or type(payload.raid)~="table"
+  or payload.raid.boss~=w.boss or tonumber(payload.raid.diff)~=w.diff
+  or tonumber(payload.raid.leader)~=LocalPlayer.UserId or os.clock()<w.earliest then return end
+ -- If a server repeat races the OFF request, track that actual fight too;
+ -- never equip or manually create another party while it runs.
+ Smart.finishRaidSample()
+ r.awaitNative=nil;r.needsLeave=false;r.lastReadyAt=nil
+ r.active={diff=w.diff,boss=w.boss,snapshot=w.snapshot,team=w.team,
+  started=os.clock(),kind="farm",native=w.continue,nativeUntil=w.nativeUntil}
+ r.farmMode="raid";Smart.farm.infPaused=true
+ if not w.continue then Smart.setNativeRaid(false,nil,false) end
+ log("native raid started:",w.boss,"difficulty",w.diff)
+end
+
 function Smart.recordReplay(attempt,payload)
  if attempt.kind~="gear" and attempt.kind~="gems" then return end
  if type(payload.win)~="boolean" then return end
@@ -832,6 +918,7 @@ end
 
 local function onBattleEvent(event, payload)
 	if event == "state" or event == "wave" then
+  if event=="state" then Smart.nativeStart(payload) end
 		local matched = nil
 		if type(payload) == "table" then
 			for k, modeName in pairs(MODE_MAP) do
@@ -897,6 +984,7 @@ local function onBattleEvent(event, payload)
     local gems=tonumber(payload.gems)
     if not won and gems==nil then gems=0 end
     Smart.endRaid(attempt,won,gems)
+    Smart.nativeResult(attempt,payload,won)
     log("raid",won and "won" or "lost",attempt.diff)
    end
   end
@@ -930,7 +1018,7 @@ end
 table.insert(apl.conns, battleRemote.OnClientEvent:Connect(onBattleEvent))
 
 local function isIdle()
-	if raidProgress.active or Smart.story.active then return false end
+	if raidProgress.active or Smart.story.active or (raidProgress.awaitNative and raidProgress.awaitNative.continue) then return false end
 	if os.clock() < modeState.lock then
 		return false
 	end
@@ -988,7 +1076,9 @@ local function syncSettings(data)
 	if isEnabled("Story") and (data.storyAuto == true or data.storyAuto == "repeat") then
 		fireRemote("Setting", "storyAuto", false)
 	end
- if isEnabled("Raid") and data.raidAuto==true then fireRemote("Setting","raidAuto",false) end
+ if isEnabled("Raid") and (data.raidAuto==true)~=(Smart.nativeDesired==true) then
+  Smart.setNativeRaid(Smart.nativeDesired==true,data,false)
+ end
 	if isEnabled("Boss Rush") and data.opts and data.opts.rushAuto ~= true then
 		fireRemote("Setting", "opt", { "rushAuto", true })
 	end
@@ -2902,14 +2992,39 @@ function Smart.raidChoice(data,lineup)
  elseif rate<=inf*1.10 then return nil end
  return r.bestCleared,"farm"
 end
+function Smart.keepNativeRaid(attempt)
+ if not apl.alive or not isEnabled("Raid") or not isEnabled("Farm Efficiency")
+  or os.clock()>=(attempt.nativeUntil or 0) then return false end
+ local data=getData()
+ if not data or not data.raidAuto or not attempt.team or not readyRaid(targetRoster(data))
+  or not sameTeam(data.team or {},attempt.team)
+  or not sameTeam(selectMetaTeam(data,true),attempt.team) then return false end
+ if isEnabled("Gear") then
+  if not Modules.Equip or type(data.gear)~="table" or type(data.equip)~="table" or data.smithPending then return false end
+  local slots,active=gearSlotsCount(),{}
+  local desired=GearBuild.plan(data,slots)
+  for _,uid in ipairs(attempt.team) do
+   active[uid]=true
+   for slot=1,slots do
+    if ((data.equip[uid] or {})[slot] or "")~=((desired[uid] or {})[slot] or "") then return false end
+   end
+  end
+  if hasBenchGear(data,active) then return false end
+ end
+ local diff,kind=Smart.raidChoice(data,attempt.team)
+ return diff==attempt.diff and kind=="farm"
+end
+
 local function tryRaid(data)
  local r=raidProgress
- if r.active or r.needsLeave then return false end
+ if r.active or r.needsLeave or r.awaitNative then return false end
+ -- Disable any previously enabled repeat before changing lineup or equipment.
+ if data.raidAuto==true or Smart.nativeDesired==true then
+  data=Smart.setNativeRaid(false,data,true)
+  if not data then return true end
+ end
  local found=targetRoster(data)
  if not readyRaid(found) then r.farmMode="infinite";r.lastReadyAt=nil;r.samplingInfinite=false;return false end
- if data.raidAuto==true then
-  fireRemote("Setting","raidAuto",false);r.farmMode="infinite";r.lastReadyAt=nil;return false
- end
  local lineup=selectMetaTeam(data,true)
  local diff,kind=Smart.raidChoice(data,lineup)
  if not diff then r.farmMode="infinite";r.lastReadyAt=nil;return false end
@@ -2925,6 +3040,7 @@ local function tryRaid(data)
  Smart.farm.infPaused=true
  Smart.tickFarm()
  local function abort()
+  if Smart.nativeDesired then Smart.setNativeRaid(false,nil,false) end
   r.preparing=false
   r.farmMode="infinite"
   r.lastReadyAt=nil
@@ -2955,12 +3071,23 @@ local function tryRaid(data)
  end
  local boss=Modules.Raid.BossKey
  if not boss then return abort() end
+ -- Only the stable winner of actual gems/hour comparisons may auto-repeat.
+ -- A periodic maintenance break gives the existing upgrade/pet/trait loops
+ -- a chance to run, even if the game keeps winning every Raid.
+ local native=false
+ local desired=kind=="farm"
+ local confirmed=Smart.setNativeRaid(desired,data,true)
+ if desired and confirmed then native=true
+ elseif not confirmed then
+  if not Smart.setNativeRaid(false,nil,true) then return abort() end
+ end
  if kind=="sample" then r.probes=(r.probes or 0)+1 end
  local createRes=invokeRemote("Raid","create",diff,boss)
  if not (createRes and createRes.ok) then return abort() end
  task.wait(1)
  if not apl.alive then invokeRemote("Raid","leave");return abort() end
- local attempt={diff=diff,boss=boss,snapshot=snapshot,started=started,kind=kind}
+ local attempt={diff=diff,boss=boss,snapshot=snapshot,started=started,kind=kind,
+  native=native,team=table.clone(lineup),nativeUntil=os.clock()+300}
  r.active=attempt
  r.preparing=false
  local startRes=invokeRemote("Raid","start")
@@ -2975,6 +3102,11 @@ local function tryRaid(data)
  return abort()
 end
 local function runModes(data)
+ local waiting=raidProgress.awaitNative
+ if waiting and waiting.continue and os.clock()>=waiting.deadline then
+  waiting.continue=false;raidProgress.needsLeave=true
+  Smart.setNativeRaid(false,nil,false)
+ end
  if Smart.story.active and os.clock()-Smart.story.active.started>MODE_TIMEOUTS.story then
   Smart.story.active=nil
   lossTimes.story=os.clock()
@@ -2985,6 +3117,7 @@ local function runModes(data)
 	if raidProgress.active and os.clock() - raidProgress.active.started > MODE_TIMEOUTS.raid then
 		local attempt = raidProgress.active
   Smart.endRaid(attempt,false,0)
+  Smart.setNativeRaid(false,nil,false)
 	end
 	if storyNeedsLeave and modeState.cur == "infinite" then
 		storyNeedsLeave = false
@@ -2999,14 +3132,18 @@ local function runModes(data)
 		data = getData() or data
 	end
 	if raidProgress.needsLeave then
-		local res = invokeRemote("Raid", "leave")
+  if not Smart.setNativeRaid(false,getData() or data,true) then return end
+  if raidProgress.active or not raidProgress.needsLeave then return end
+  local res = invokeRemote("Raid", "leave")
 		if not (res and res.ok) and modeState.cur ~= "infinite" then return end
   raidProgress.needsLeave=false
+  raidProgress.awaitNative=nil
   modeState.cur="infinite"
   task.wait(1)
   data=getData() or data
   Smart.finishRaidSample()
  end
+ if raidProgress.active or raidProgress.awaitNative then return end
  if isEnabled("Raid") and tryRaid(data) then return end
  if not isEnabled("Raid") then raidProgress.farmMode="infinite";raidProgress.lastReadyAt=nil;raidProgress.samplingInfinite=false end
  if raidProgress.needsLeave then return end
@@ -3038,7 +3175,8 @@ local function runModes(data)
 	Smart.tryEfficiency(cur)
 end
 
--- Executor-only anti-idle, identity elevation and teleport persistence removed.
+-- Anti-idle is opt-in via Todo and disconnected by STOP. No identity changes.
+Smart.installAntiAfk()
 
 log("started  (team power " .. tostring(teamPower(getData() or {})) .. ")")
 while apl.alive do
@@ -3058,19 +3196,19 @@ while apl.alive do
 		if isEnabled("Auto Taiyaki") and cooldownReady("taiyaki", 30) then
 			runChecked("autoTaiyaki", Smart.autoTaiyaki)
 		end
-		if not raidProgress.active and isEnabled("Upgrade Heroes") and cooldownReady("heroes", 30) then
+		if not raidProgress.active and not (raidProgress.awaitNative and raidProgress.awaitNative.continue) and isEnabled("Upgrade Heroes") and cooldownReady("heroes", 30) then
 			runChecked("upgradeHeroes", upgradeHeroes, getData() or data)
 		end
 		if isEnabled("Gear") and canManageGear() and cooldownReady("gear", 120) then
 			runChecked("autoGear", autoGear, getData() or data)
 		end
-		if not raidProgress.active and isEnabled("Summon") and cooldownReady("summon", 20) then
+		if not raidProgress.active and not (raidProgress.awaitNative and raidProgress.awaitNative.continue) and isEnabled("Summon") and cooldownReady("summon", 20) then
 			runChecked("autoSummon", autoSummon, getData() or data)
 		end
-		if not raidProgress.active and isEnabled("Traits") and cooldownReady("crests", 10) then
+		if not raidProgress.active and not (raidProgress.awaitNative and raidProgress.awaitNative.continue) and isEnabled("Traits") and cooldownReady("crests", 10) then
 			runChecked("autoCrests", autoCrests, getData() or data)
 		end
-		if not raidProgress.active and isEnabled("Pets") and cooldownReady("pets", 60) then
+		if not raidProgress.active and not (raidProgress.awaitNative and raidProgress.awaitNative.continue) and isEnabled("Pets") and cooldownReady("pets", 60) then
 			runChecked("autoPets", autoPets, getData() or data)
 		end
 		if isEnabled("Guild") and cooldownReady("guild", 300) then
