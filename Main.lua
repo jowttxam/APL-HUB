@@ -75,7 +75,29 @@ local function runFoodOnly()
  end
  local function eatAvailable()
   local data=peek()
-  if not data then return end
+  if not data or not apl.alive then return end
+  -- Use the game's exact recipe/inventory cap to craft the largest valid batch.
+  local cookCount=type(data.ingr)=="table" and math.floor(tonumber(kitchen.MaxCook(data,id)) or 0) or 0
+  if cookCount>0 then
+   local before=kitchen.Food(data,id)
+   local ok,result=pcall(remote.InvokeServer,remote,"cook",id,cookCount)
+   if ok and type(result)=="table" and result.ok then
+    local updated
+    for _=1,10 do
+     if not apl.alive then return end
+     local live=peek()
+     if live and kitchen.Food(live,id)>before then updated=live;break end
+     task.wait(.25)
+    end
+    if not updated then return end
+    data=updated
+    print("[APL] Food-only: cooked "..cookCount.." Taiyaki")
+   else
+    -- Existing servings can still be used if cooking fails.
+    data=peek()
+    if not data then return end
+   end
+  end
   local eaten=0
   for _=1,math.ceil(maxTime/duration) do
    if not apl.alive then break end
@@ -84,7 +106,7 @@ local function runFoodOnly()
    local count=kitchen.Food(data,id)
    if count<1 or maxTime-remaining<duration then break end
 
-   -- Sole gameplay action: use one existing Taiyaki serving, never cook.
+   -- Only use Taiyaki servings; never touch other gameplay systems.
    local replace=meal~=nil and meal.id~=id
    local ok,result=pcall(remote.InvokeServer,remote,"eat",id,replace)
    if not ok or type(result)~="table" or not result.ok then break end
@@ -108,7 +130,7 @@ local function runFoodOnly()
   end
   if eaten>0 then print("[APL] Food-only: used "..eaten.." Taiyaki") end
  end
- print("[APL] FOOD ONLY | Taiyaki use only; GUI and other systems disabled")
+ print("[APL] FOOD ONLY | Taiyaki craft + use; GUI and other systems disabled")
  while apl.alive do
   local ok,err=pcall(eatAvailable)
   if not ok then warn("[APL] Food-only: "..tostring(err)) end
