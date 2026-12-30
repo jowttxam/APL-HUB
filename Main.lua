@@ -8,6 +8,11 @@ local function main()
 local statusGui, statusText, goalTitle, goalText, metricsText, stopButton
 local running = true
 local stopCurrent
+local Smart = {
+ ui = {},
+ story = {losses = {}, active = nil, goal = nil},
+ farm = {buckets = {}, replays = {}, nextReplayAt = 0},
+}
 
 local function report(kind, ...)
 	local pieces = {}
@@ -53,7 +58,7 @@ local WHITE = Color3.fromRGB(245, 245, 245)
 local BLACK = Color3.fromRGB(17, 17, 17)
 local GREY = Color3.fromRGB(161, 161, 161)
 local EDGE = Color3.fromRGB(56, 56, 56)
-local HEIGHT, HEADER = 392, 43
+local HEIGHT, HEADER = 480, 43
 local panel = Instance.new("Frame")
 panel.AnchorPoint = Vector2.new(0.5, 0)
 panel.Position = UDim2.new(0.5, 0, 0, 12)
@@ -233,15 +238,23 @@ local timerValue = makeLabel(content, 12, 294, 20, 13, WHITE)
 timerValue.TextXAlignment = Enum.TextXAlignment.Right
 timerValue.Font = Enum.Font.GothamBold
 timerValue.Text = "—"
-metricsText = makeLabel(content, 12, 318, 17, 11, GREY)
+lineAt(content, 319)
+Smart.ui.story = makeLabel(content, 12, 323, 25, 11, WHITE)
+Smart.ui.story.Text = "STORY | Waiting for data"
+Smart.ui.resource = makeLabel(content, 12, 350, 25, 11, WHITE)
+Smart.ui.resource.Text = "RESOURCE | Waiting for data"
+Smart.ui.farm = makeLabel(content, 12, 377, 25, 11, WHITE)
+Smart.ui.farm.Text = "FARM | Measuring rewards"
+lineAt(content, 404)
+metricsText = makeLabel(content, 12, 407, 17, 11, GREY)
 metricsText.Size = UDim2.new(1, -84, 0, 17)
 metricsText.Text = "Gems —"
-statusText = makeLabel(content, 12, 335, 12, 10, GREY)
+statusText = makeLabel(content, 12, 424, 12, 10, GREY)
 statusText.Size = UDim2.new(1, -84, 0, 12)
 statusText.TextWrapped = false
 statusText.TextTruncate = Enum.TextTruncate.AtEnd
 statusText.Text = "Loading..."
-stopButton = makeButton(content, "STOP", UDim2.new(1, -65, 0, 318), UDim2.fromOffset(53, 24))
+stopButton = makeButton(content, "STOP", UDim2.new(1, -65, 0, 407), UDim2.fromOffset(53, 24))
 stopButton.Activated:Connect(function()
 	running = false
 	if stopCurrent then stopCurrent() end
@@ -311,6 +324,7 @@ local DEFAULT_CONFIG = {
 		["Reforge Gear"] = true,
 		["Limit Break Gear"] = true,
 		["Farm Gear"] = true,
+		["Farm Efficiency"] = true,
 		["Guild"] = true,
 		["Claim Rewards"] = true,
 	},
@@ -329,6 +343,7 @@ local TIMINGS = {
 	ModeEvery = 15,
 	PowerMargin = 1,
 	StoryPowerMultiplier = 1.2,
+	StoryRetryMultiplier = 1.05, -- require at least 5% more power after a loss
 	LossBackoff = 600,
 	BossRushInterval = 3600,
 	AntiAfkEvery = 90,
@@ -372,7 +387,9 @@ if env.APL and env.APL.stop then
 end
 
 local apl = {
-	alive = running,
+ alive = running,
+ previousStoryLosses = type(env.APL) == "table" and type(env.APL.smartStory) == "table"
+  and env.APL.smartStory.losses or nil,
 	conns = {},
 	-- Preserve the timer when APL is restarted in the same game session.
 	bossRushNextAt = type(env.APL) == "table" and tonumber(env.APL.bossRushNextAt) or 0,
@@ -583,6 +600,13 @@ local storyNeedsLeave = false
 -- Current-session progression, accessible through APL.raidProgress for inspection.
 local raidProgress = { nextDiff = 1, active = nil, loss = nil, complete = false }
 apl.raidProgress = raidProgress
+-- Keep per-stage Story failures on re-executing APL in this game session.
+if type(apl.previousStoryLosses) == "table" then
+ Smart.story.losses = apl.previousStoryLosses
+end
+apl.previousStoryLosses = nil
+apl.smartStory = Smart.story
+apl.farmEfficiency = Smart.farm
 
 local MODE_MAP = {
 	story = "story",
@@ -609,12 +633,102 @@ local MODE_TIMEOUTS = {
 	duel = 300,
 }
 
+
+-- Counters use the game's actual reward events, not changes to gem balance.
+-- A bounded 15-minute Infinite window limits memory and reacts to new builds.
+function Smart.storyKey(stage, diff)
+ return tostring(diff)..":"..tostring(stage)
+end
+function Smart.storyNeed(stage, diff, rec)
+ if type(rec)~="number" or rec<=0 or rec>=math.huge then return math.huge end
+ local loss=Smart.story.losses[Smart.storyKey(stage,diff)]
+ return math.ceil(math.max(rec*TIMINGS.StoryPowerMultiplier,
+  loss and (tonumber(loss.power) or 0)*TIMINGS.StoryRetryMultiplier or 0))
+end
+function Smart.bucket(minute)
+ local buckets=Smart.farm.buckets
+ if not buckets[minute] then buckets[minute]={seconds=0,gems=0,clears=0} end
+ return buckets[minute]
+end
+function Smart.tickFarm()
+ local f=Smart.farm
+ local now=os.clock()
+ local m=math.floor(now/60)
+ if f.wasInfinite and f.at and now>f.at then
+  local cursor=math.max(f.at,(m-14)*60)
+  while cursor<now do
+   local index=math.floor(cursor/60)
+   local untilAt=math.min(now,(index+1)*60)
+   if untilAt<=cursor then break end
+   local b=Smart.bucket(index)
+   b.seconds=b.seconds+untilAt-cursor
+   cursor=untilAt
+  end
+ end
+ for index in pairs(f.buckets) do if index<m-14 then f.buckets[index]=nil end end
+ f.at=now
+ f.wasInfinite=modeState.cur=="infinite" and f.confirmedInfinite==true
+  and not Smart.story.active and not raidProgress.active
+end
+function Smart.infRate()
+ Smart.tickFarm()
+ local sec,gems,count=0,0,0
+ for _,b in pairs(Smart.farm.buckets) do
+  sec=sec+b.seconds;gems=gems+b.gems;count=count+b.clears
+ end
+ if sec<180 or count<3 then return nil,sec,count end
+ return gems*3600/sec,sec,count
+end
+function Smart.recordReplay(attempt,payload)
+ if attempt.kind~="gear" and attempt.kind~="gems" then return end
+ if type(payload.win)~="boolean" then return end
+ local gems=tonumber(payload.gems)
+ if payload.win==false then gems=0 end
+ if not gems or gems<0 or gems>=math.huge then return end
+ local key=Smart.storyKey(attempt.stage,attempt.diff)
+ local row=Smart.farm.replays[key]
+ if not row then row={stage=attempt.stage,diff=attempt.diff,samples={}};Smart.farm.replays[key]=row end
+ -- Count battle time plus conservative exit/selection allowance (15 sec).
+ row.samples[#row.samples+1]={gems=gems,seconds=math.max(1,os.clock()-attempt.started)+15,
+  win=payload.win,at=os.clock(),power=attempt.power}
+ while #row.samples>4 do table.remove(row.samples,1) end
+end
+function Smart.replayRate(row)
+ local sec,gems,wins=0,0,0
+ for _,s in ipairs(row.samples) do
+  if os.clock()-s.at<=3600 then
+   sec=sec+s.seconds;gems=gems+s.gems
+   if s.win then wins=wins+1 end
+  end
+ end
+ if wins<2 or sec<=0 then return nil,wins end
+ return gems*3600/sec,wins
+end
+function Smart.storyResult(payload)
+ local a=Smart.story.active
+ if not a or type(payload)~="table" or tostring(payload.stage)~=tostring(a.stage) then return end
+ local diff=payload.diff
+ if type(Modules.Story.DiffId)=="function" and diff~=nil then
+  local ok,id=pcall(Modules.Story.DiffId,diff)
+  if ok and id~=nil then diff=id end
+ end
+ if tostring(diff)~=tostring(a.diff) then return end
+ Smart.story.active=nil
+ local key=Smart.storyKey(a.stage,a.diff)
+ if payload.win==false and a.power>0 then
+  Smart.story.losses[key]={power=a.power,at=os.clock()}
+ elseif payload.win==true then Smart.story.losses[key]=nil end
+ Smart.recordReplay(a,payload)
+ Smart.tickFarm()
+end
+
 local function setMode(mode, lockSec)
 	modeState.cur = mode
 	modeState.expire = os.clock() + (MODE_TIMEOUTS[mode] or 600)
 	if lockSec then
 		modeState.lock = os.clock() + lockSec
 	end
+	Smart.tickFarm()
 end
 
 local function onBattleEvent(event, payload)
@@ -628,13 +742,30 @@ local function onBattleEvent(event, payload)
 				end
 			end
 		end
-		if matched then
-			setMode(matched)
-		elseif modeState.lock <= os.clock() then
-			modeState.cur = "infinite"
-		end
-	elseif event == "storyend" then
-		if type(payload) == "table" then
+  -- "cleared" rewards are Infinite-only when normal wave state is confirmed.
+  Smart.farm.confirmedInfinite = not matched and type(payload)=="table"
+   and tonumber(payload.wave)~=nil and not payload.secret and not payload.speedrun
+  if matched then
+   setMode(matched)
+  elseif modeState.lock <= os.clock() then
+   modeState.cur = "infinite"
+  end
+  Smart.tickFarm()
+ elseif event == "cleared" then
+  if type(payload)=="table" and modeState.cur=="infinite" and Smart.farm.confirmedInfinite
+   and not Smart.story.active and not raidProgress.active and not payload.secret and not payload.run then
+   local special=false
+   for k in pairs(MODE_MAP) do if payload[k] then special=true;break end end
+   local gems=tonumber(payload.gems)
+   if not special and gems and gems>=0 and gems<math.huge then
+    Smart.tickFarm()
+    local b=Smart.bucket(math.floor(os.clock()/60))
+    b.gems=b.gems+gems;b.clears=b.clears+1
+   end
+  end
+ elseif event == "storyend" then
+  Smart.storyResult(payload)
+  if type(payload) == "table" then
 			if payload.win == false then
 				lossTimes.story = os.clock()
 				log("story lost at stage", payload.stage)
@@ -704,7 +835,7 @@ end
 table.insert(apl.conns, battleRemote.OnClientEvent:Connect(onBattleEvent))
 
 local function isIdle()
-	if raidProgress.active then return false end
+	if raidProgress.active or Smart.story.active then return false end
 	if os.clock() < modeState.lock then
 		return false
 	end
@@ -1003,10 +1134,8 @@ local function autoSummon(data)
 		end)
 		cost = okCost and tonumber(cost) or nil
 		if not cost or cost <= 0 then return end
-		local reserve = awakenReserve(current)
-		if isEnabled("Gear") and (isEnabled("Upgrade Gear") or isEnabled("Limit Break Gear")) then
-			reserve = reserve + (tonumber(apl.gearGemReserve) or 0)
-		end
+  local budget = Smart.resourceBudget(current, cost)
+  local reserve = budget.awaken + budget.gearReserve
 		if (tonumber(current.gems) or 0) - reserve < cost then return end
 		-- Awaken eligible pool units before any further paid rolls.
 		for _, hero in pairs(targetRoster(current)) do
@@ -1305,7 +1434,12 @@ local function refreshMetaPanel(data)
 		phase, goal = "RAID", "Prepare difficulty " .. tostring(diffId)
 	end
 	if raidProgress.complete then raidTitle.Text = "RAID PROGRESSION / CLEARED" else raidTitle.Text = "RAID PROGRESSION" end
-	goalTitle.Text = "NEXT GOAL  |  " .. phase
+ if (phase=="COLLECT" or phase=="COMPLETE") and Smart.story.active then
+  local a=Smart.story.active
+  phase="STORY"
+  goal=a.name and ("Farm "..a.name) or ("Clear stage "..a.stage.." / D"..a.diff)
+ end
+ goalTitle.Text = "NEXT GOAL  |  " .. phase
 	goalText.Text = goal
 	-- Same visual ordering as the reference: back L, back R, front R, front L.
 	local order = {3, 4, 2, 1}
@@ -1314,6 +1448,7 @@ local function refreshMetaPanel(data)
 	for i = 1, 4 do updateHeroCard(heroCards[i], data, (data.team or {})[order[i]]) end
 	metricsText.Text = "Pool " .. count .. "/8   |   Gems " .. tostring(data.gems or 0)
 	updateRaidTimer()
+	Smart.refreshPanel(data)
 end
 
 -- UI-only timer: does not start battles or alter farming/check intervals.
@@ -1816,7 +1951,14 @@ function GearBuild.upgrade(data, expected)
 		local item = data.gear[row.gid]
 		if item and GearBuild.investable(item, row.hero) and mapGearOwners(data)[row.gid] == row.uid then
 			local lv = tonumber(item.l) or 0
-			local gems = (tonumber(data.gems) or 0) - awakenReserve(data)
+   local budget=Smart.resourceBudget(data)
+   local gems=(tonumber(data.gems) or 0)-budget.awaken
+   -- Fill the target pool first once cheap guide pieces reach +3.
+   if lv>=3 and budget.nextGear and budget.nextGear.level<3 then
+    gems=-1 -- basic guide pieces take priority over expensive upgrades
+   elseif budget.missing>0 and lv>=3 and isEnabled("Summon") then
+    gems=gems-(budget.rollCost or math.huge)
+   end
 			local op, extra
 			if lv < max and isEnabled("Upgrade Gear") then
 				local ok, cost = pcall(meta.UpgradeCost, item)
@@ -1848,23 +1990,56 @@ function GearBuild.upgrade(data, expected)
 	end
 	return data
 end
-function GearBuild.refreshGemReserve(data)
-	apl.gearGemReserve=0
-	if not data or data.smithPending then return end
-	local meta=Modules.Meta
-	for _, row in ipairs(GearBuild.activeItems(data)) do
-		local item=data.gear[row.gid]
-		local lv=tonumber(item.l) or 0
-		local ok,cost
-		if lv<(tonumber(meta.GearMaxLevel) or 5) and isEnabled("Upgrade Gear") then
-			ok,cost=pcall(meta.UpgradeCost,item)
-		elseif lv<(tonumber(meta.GearBreakMax) or 10) and isEnabled("Limit Break Gear")
-			and (GearBuild.quality(item) or 0)>=.7 and GearBuild.spare(data,row.gid,item) then
-			ok,cost=pcall(meta.BreakCost,item)
-		end
-		if ok and tonumber(cost) and cost>0 then apl.gearGemReserve=cost; return end
-	end
+
+-- Determine the next actual, purchasable upgrade from the guide-approved gear.
+-- Don't reserve for a Limit Break that has no eligible duplicate.
+function GearBuild.nextSpend(data)
+ if not data or data.smithPending or not Modules.Equip or type(data.gear)~="table"
+  or type(data.equip)~="table" or not isEnabled("Gear") then return nil end
+ local meta=Modules.Meta
+ local best
+ for _,row in ipairs(GearBuild.activeItems(data)) do
+  local item=data.gear[row.gid]
+  local lv=tonumber(item.l) or 0
+  local ok,cost,op
+  if lv<(tonumber(meta.GearMaxLevel) or 5) and isEnabled("Upgrade Gear") then
+   ok,cost=pcall(meta.UpgradeCost,item);op="upgrade"
+  elseif lv>=(tonumber(meta.GearMaxLevel) or 5)
+   and lv<math.min(10,tonumber(meta.GearBreakMax) or 10)
+   and isEnabled("Limit Break Gear") and (GearBuild.quality(item) or 0)>=.7 then
+   local needOk,need=pcall(meta.BreakNeed,item)
+   if needOk and need==1 and GearBuild.spare(data,row.gid,item) then
+    ok,cost=pcall(meta.BreakCost,item);op="limit"
+   end
+  end
+  cost=ok and tonumber(cost) or nil
+  if cost and cost>=0 and cost<math.huge then
+   local entry={cost=cost,level=lv,uid=row.uid,name=(GearBuild.def(item) or {}).name or row.gid,op=op}
+   if not best or (lv<3 and best.level>=3) then best=entry end
+  end
+ end
+ return best
 end
+function Smart.resourceBudget(data, knownRollCost)
+ local found=targetRoster(data)
+ local missing=0
+ for i=1,#TARGETS do if not found[i] then missing=missing+1 end end
+ local awaken=isEnabled("Upgrade Heroes") and awakenReserve(data) or math.max(0,tonumber(config.GemReserve) or 0)
+ local roll=knownRollCost
+ if not roll and isEnabled("Summon") then
+  local ok,cost=pcall(function() return Modules.Defs.SummonCost(data,10,nil,Modules.Defs.Tier("normal")) end)
+  if ok then roll=tonumber(cost) end
+ end
+ if roll and (roll<=0 or roll>=math.huge) then roll=nil end
+ local nextGear=GearBuild.nextSpend(data)
+ local gearReserve=nextGear and (missing==0 or nextGear.level<3 or not isEnabled("Summon")) and nextGear.cost or 0
+ local free=math.max(0,(tonumber(data.gems) or 0)-awaken-gearReserve)
+ return {missing=missing,awaken=awaken,rollCost=roll,gearReserve=gearReserve,nextGear=nextGear,free=free}
+end
+function GearBuild.refreshGemReserve(data)
+ apl.gearGemReserve=data and Smart.resourceBudget(data).gearReserve or 0
+end
+
 local function autoGear(data)
 	if not Modules.Equip or not canManageGear() then return false end
 	apl.gearGemReserve=0
@@ -1982,53 +2157,63 @@ local function tryWorldBoss()
 	return false
 end
 
-local function nextStoryStage(data)
-	local power = teamPower(data)
-	for _, diff in ipairs(Modules.Story.Diffs or {}) do
-		local okDiff, diffUnlocked = pcall(Modules.Story.DiffUnlocked, data, diff.id)
-		-- Prog preserves the game's world/chapter unlock metadata.
-		local okProg, prog = pcall(Modules.Story.Prog, data, diff.id)
-		if okDiff and diffUnlocked and okProg and type(prog) == "table" then
-			for stage = 1, (Modules.Story.Count or 0) do
-				local okStage, stageUnlocked = pcall(Modules.Story.Unlocked, prog, stage)
-				if okStage and stageUnlocked and (tonumber(prog[stage]) or 0) == 0 then
-					local okRec, recommended = pcall(Modules.Story.RecPower, stage, diff.id)
-					recommended = okRec and tonumber(recommended) or nil
-					-- Never start when the recommendation is unknown, zero, or invalid.
-					if recommended and recommended > 0 and recommended < math.huge
-						and power >= recommended * TIMINGS.StoryPowerMultiplier then
-						return { stage = stage, diff = diff.id, recommended = recommended }
-					end
-					break
-				end
-			end
-		end
-	end
-	return nil
-end
 
+local function nextStoryStage(data)
+ local power=teamPower(data)
+ local blocked
+ for _,diff in ipairs(Modules.Story.Diffs or {}) do
+  local okDiff,unlocked=pcall(Modules.Story.DiffUnlocked,data,diff.id)
+  local okProg,prog=pcall(Modules.Story.Prog,data,diff.id)
+  if okDiff and unlocked and okProg and type(prog)=="table" then
+   for stage=1,(Modules.Story.Count or 0) do
+    local okStage,open=pcall(Modules.Story.Unlocked,prog,stage)
+    if okStage and open and (tonumber(prog[stage]) or 0)==0 then
+     local okRec,rec=pcall(Modules.Story.RecPower,stage,diff.id)
+     rec=okRec and tonumber(rec) or nil
+     local need=Smart.storyNeed(stage,diff.id,rec)
+     local pick={stage=stage,diff=diff.id,recommended=rec,need=need,power=power,
+      retry=Smart.story.losses[Smart.storyKey(stage,diff.id)]~=nil}
+     if need<math.huge and power>=need then return pick,pick end
+     blocked=blocked or pick
+     break
+    end
+   end
+  end
+ end
+ return nil,blocked
+end
+function Smart.startStory(data,pick,kind)
+ if Smart.story.active or not pick or not pick.stage or not pick.diff then return false end
+ local okRec,rec=pcall(Modules.Story.RecPower,pick.stage,pick.diff)
+ local power=teamPower(data)
+ local need=Smart.storyNeed(pick.stage,pick.diff,okRec and tonumber(rec) or nil)
+ if need>=math.huge or power<need or data.storyAuto==true or data.storyAuto=="repeat" then return false end
+ local a={stage=pick.stage,diff=pick.diff,kind=kind,power=power,started=os.clock(),name=pick.name}
+ Smart.story.active=a
+ Smart.tickFarm()
+ local res=invokeRemote("Story","start",pick.stage,pick.diff)
+ if res and res.ok then
+  if kind~="progress" then Smart.farm.nextReplayAt=os.clock()+600 end
+  if Smart.story.active==a then setMode("story",20) end
+  log("story",kind,pick.stage,"difficulty",pick.diff,kind=="gear" and pick.name or "")
+  return true
+ end
+ if Smart.story.active==a then Smart.story.active=nil end
+ Smart.tickFarm()
+ lossTimes.story=os.clock()
+ log("story start refused:",res and res.msg)
+ return false
+end
 local function tryStory(data)
-	if isInLossBackoff("story") then
-		return false
-	end
-	-- Wait for the server to acknowledge that automatic Story chaining is off.
-	if data.storyAuto == true or data.storyAuto == "repeat" then
-		fireRemote("Setting", "storyAuto", false)
-		return false
-	end
-	local pick = nextStoryStage(data)
-	if not pick then
-		return false
-	end
-	local res = invokeRemote("Story", "start", pick.stage, pick.diff)
-	if res and res.ok then
-		log("story: stage", pick.stage, "difficulty", pick.diff)
-		setMode("story", 20)
-		return true
-	end
-	log("story start refused:", res and res.msg)
-	lossTimes.story = os.clock()
-	return false
+ local pick,goal=nextStoryStage(data)
+ Smart.story.goal=goal
+ if isInLossBackoff("story") then return false end
+ if data.storyAuto==true or data.storyAuto=="repeat" then
+  fireRemote("Setting","storyAuto",false)
+  return false
+ end
+ if not pick then return false end
+ return Smart.startStory(data,pick,"progress")
 end
 
 -- Craft or replay only a known Story map with guide-listed gear missing
@@ -2047,7 +2232,7 @@ function GearBuild.farmPick(data)
 					local okStage, unlocked = pcall(story.Unlocked, prog, stage)
 					local okRec, rec = pcall(story.RecPower, stage, diff.id)
 					local st = type(story.Stages) == "table" and story.Stages[stage]
-					if okStage and unlocked and okRec and tonumber(rec) and rec > 0 and power >= rec*TIMINGS.StoryPowerMultiplier and st then
+					if okStage and unlocked and okRec and tonumber(rec) and rec > 0 and power >= Smart.storyNeed(stage,diff.id,tonumber(rec)) and st then
 						local okMap, map = pcall(story.GearMap, st.chapter)
 						if okMap and type(map)=="string" then
 							local old = safe[map]
@@ -2160,14 +2345,81 @@ function GearBuild.tryFarm(data)
 		end
 	end
 	-- At most one targeted replay per interval; never repeat the next story stage automatically.
-	local res=invokeRemote("Story","start",pick.stage,pick.diff)
-	gearState.nextFarmAt=os.clock()+math.max(600,tonumber(config.GearFarmInterval) or 600)
-	if res and res.ok then
-		log("farm build gear",pick.name,"stage",pick.stage,"difficulty",pick.diff)
-		setMode("story",20)
-		return true
-	end
-	return false
+ gearState.nextFarmAt=os.clock()+math.max(600,tonumber(config.GearFarmInterval) or 600)
+ return Smart.startStory(data,pick,"gear")
+end
+
+
+function Smart.bestReplay(data, requireEligible)
+ local best,bestRate
+ local power=data and teamPower(data) or 0
+ for _,row in pairs(Smart.farm.replays) do
+  local rate=Smart.replayRate(row)
+  local eligible=true
+  if requireEligible then
+   local story=Modules.Story
+   local okDiff,open=pcall(story.DiffUnlocked,data,row.diff)
+   local okProg,prog=pcall(story.Prog,data,row.diff)
+   local okStage,unlocked=pcall(story.Unlocked,prog,row.stage)
+   local okRec,rec=pcall(story.RecPower,row.stage,row.diff)
+   eligible=okDiff and open and okProg and type(prog)=="table"
+    and (tonumber(prog[row.stage]) or 0)>0 and okStage and unlocked and okRec
+    and power>=Smart.storyNeed(row.stage,row.diff,tonumber(rec))
+   local latest=row.samples[#row.samples]
+   -- Old battle timings stop being representative after major power changes.
+   if not latest or latest.power<=0 or math.abs(power/latest.power-1)>.2 then eligible=false end
+  end
+  if rate and eligible and (not bestRate or rate>bestRate) then best,bestRate=row,rate end
+ end
+ return best,bestRate
+end
+function Smart.tryEfficiency(data)
+ if not isEnabled("Farm Efficiency") or not isEnabled("Story") or not isIdle()
+  or modeState.cur~="infinite" or raidProgress.loss or isInLossBackoff("story")
+  or os.clock()<(Smart.farm.nextReplayAt or 0) then return false end
+ if data.storyAuto==true or data.storyAuto=="repeat" then return false end
+ local goal=Smart.story.goal
+ if goal and goal.retry and teamPower(data)<goal.need then return false end
+ local inf=Smart.infRate()
+ local row,rate=Smart.bestReplay(data,true)
+ -- Infinite remains the default: sample optional Story replays no more often
+ -- than once per 10 min, after real data shows a clear 15% advantage.
+ if not inf or not rate or not row or rate<=inf*1.15 then return false end
+ Smart.farm.nextReplayAt=os.clock()+600
+ return Smart.startStory(data,{stage=row.stage,diff=row.diff},"gems")
+end
+function Smart.number(n)
+ n=tonumber(n)
+ if not n or n>=math.huge or n~=n then return "—" end
+ if n>=1000000 then return string.format("%.1fM",n/1000000) end
+ if n>=1000 then return string.format("%.1fK",n/1000) end
+ return tostring(math.floor(n+.5))
+end
+function Smart.refreshPanel(data)
+ local story=Smart.story.active or Smart.story.goal
+ if not isEnabled("Story") then Smart.ui.story.Text="STORY | Disabled"
+ elseif Smart.story.active then
+  local a=Smart.story.active
+  Smart.ui.story.Text="STORY | "..string.upper(a.kind).." "..a.stage.." / D"..a.diff
+   ..(a.name and (" · "..a.name) or "")
+ elseif story then
+  local power=teamPower(data)
+  local needed=story.need
+  local state=story.retry and "Retry at " or "Need "
+  Smart.ui.story.Text="STORY | "..story.stage.." / D"..story.diff.." · "
+   ..state..Smart.number(needed).." ("..Smart.number(power)..")"
+ else Smart.ui.story.Text="STORY | No unlocked target / checking" end
+ local b=Smart.resourceBudget(data)
+ local nextText=b.awaken>0 and "Awaken first"
+  or (b.gearReserve>0 and b.nextGear and ("Next: "..b.nextGear.name.." +"..(b.nextGear.level+1)))
+  or (b.missing>0 and ("Collect "..b.missing.." target(s)") or "Summon for stars")
+ Smart.ui.resource.Text="RESOURCE | Evo "..Smart.number(b.awaken).." · Gear "
+  ..Smart.number(b.gearReserve).." · Free "..Smart.number(b.free).."\n"..nextText
+ local inf=Smart.infRate()
+ local _,best=Smart.bestReplay(nil,false)
+ Smart.ui.farm.Text="FARM | INF "..(inf and Smart.number(inf).."/h" or "measuring")
+  .." · STORY "..(best and Smart.number(best).."/h" or "measuring")
+ if not isEnabled("Farm Efficiency") then Smart.ui.farm.Text=Smart.ui.farm.Text.." · Auto OFF" end
 end
 
 local function tryBossRush(data)
@@ -2288,7 +2540,13 @@ local function tryRaid(data)
 	return false
 end
 local function runModes(data)
-	-- Never change team mid-raid. Treat missing end event as an unknown loss after timeout.
+ if Smart.story.active and os.clock()-Smart.story.active.started>MODE_TIMEOUTS.story then
+  Smart.story.active=nil
+  lossTimes.story=os.clock()
+  storyNeedsLeave=modeState.cur=="story"
+  Smart.tickFarm()
+ end
+ -- Never change team mid-raid. Treat missing end event as an unknown loss after timeout.
 	if raidProgress.active and os.clock() - raidProgress.active.started > MODE_TIMEOUTS.raid then
 		local attempt = raidProgress.active
 		raidProgress.loss = { diff = attempt.diff, snapshot = attempt.snapshot, checkedAt = os.clock() }
@@ -2331,12 +2589,14 @@ local function runModes(data)
 	if raidProgress.loss then return end
 	if isEnabled("World Boss") and tryWorldBoss() then return end
 	if isEnabled("Boss Rush") and tryBossRush(cur) then return end
+	Smart.tryEfficiency(cur)
 end
 
 -- Executor-only anti-idle, identity elevation and teleport persistence removed.
 
 log("started  (team power " .. tostring(teamPower(getData() or {})) .. ")")
 while apl.alive do
+	Smart.tickFarm()
 	local data = getData()
 	if data then
 		runChecked("finishTutorial", finishTutorial, data)
@@ -2352,6 +2612,9 @@ while apl.alive do
 		if not raidProgress.active and isEnabled("Upgrade Heroes") and cooldownReady("heroes", 30) then
 			runChecked("upgradeHeroes", upgradeHeroes, getData() or data)
 		end
+		if isEnabled("Gear") and canManageGear() and cooldownReady("gear", 120) then
+			runChecked("autoGear", autoGear, getData() or data)
+		end
 		if not raidProgress.active and isEnabled("Summon") and cooldownReady("summon", 20) then
 			runChecked("autoSummon", autoSummon, getData() or data)
 		end
@@ -2360,9 +2623,6 @@ while apl.alive do
 		end
 		if not raidProgress.active and isEnabled("Pets") and cooldownReady("pets", 60) then
 			runChecked("autoPets", autoPets, getData() or data)
-		end
-		if isEnabled("Gear") and canManageGear() and cooldownReady("gear", 120) then
-			runChecked("autoGear", autoGear, getData() or data)
 		end
 		if isEnabled("Guild") and cooldownReady("guild", 300) then
 			runChecked("autoGuild", autoGuild, getData() or data)
