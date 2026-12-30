@@ -549,19 +549,31 @@ local function fireRemote(name, ...)
 	end
 end
 
--- Use the game's own replicated Auto Raid preference; never assume an
--- enable/disable request succeeded before issuing a manual Raid start.
+-- The real RaidAutoFight button reads Client.State's raidAuto field.
+-- Use the same server setting as its OnClick, not a cosmetic text change.
+function Smart.nativeSetting(data)
+ local state=Modules.KitchenState -- Client.State, also used by the kitchen
+ if state and type(state.Peek)=="function" then
+  local ok,live=pcall(state.Peek)
+  if ok and type(live)=="table" then return live.raidAuto==true end
+ end
+ if type(data)=="table" then return data.raidAuto==true end
+ return nil
+end
 function Smart.setNativeRaid(enabled,data,verify)
  enabled=enabled==true
+ local wasDesired=Smart.nativeDesired==true
  Smart.nativeDesired=enabled
  data=data or getData()
- if data and (data.raidAuto==true)==enabled then return data end
+ -- Even when OFF is still displayed, cancel any outstanding enable request.
+ if data and Smart.nativeSetting(data)==enabled and not (wasDesired and not enabled) then return data end
  fireRemote("Setting","raidAuto",enabled)
+ Smart.nativeSentAt=os.clock()
  if not verify then return end
  for _=1,12 do
   if not apl.alive then return nil end
   local live=getData()
-  if live and (live.raidAuto==true)==enabled then return live end
+  if live and Smart.nativeSetting(live)==enabled then return live end
   task.wait(.2)
  end
  return nil
@@ -694,6 +706,9 @@ function Smart.loadRaid()
   raidProgress.loss={diff=raidProgress.nextDiff,snapshot=loss.snapshot,checkedAt=os.clock()-ago}
  end
  raidProgress.samples=Smart.farm.raids
+ if type(previous)=="table" and previous.key==Smart.raidKey and type(previous.active)=="table" then
+  Smart.resumeCandidate=previous.active
+ end
  apl.previousRaid=nil
 end
 Smart.loadRaid()
@@ -862,6 +877,17 @@ function Smart.nativeStart(payload)
  r.farmMode="raid";Smart.farm.infPaused=true
  if not w.continue then Smart.setNativeRaid(false,nil,false) end
  log("native raid started:",w.boss,"difficulty",w.diff)
+end
+
+-- Recheck the actual switch during an active Raid as well. Some servers
+-- acknowledge the setting only after party creation or battle entry.
+function Smart.syncActiveRaidAuto(data)
+ local attempt=raidProgress.active
+ if not apl.alive or not attempt or not attempt.native or not isEnabled("Raid") then return end
+ if Smart.nativeSetting(data)==true then return end
+ if os.clock()-(Smart.nativeSentAt or -math.huge)>=5 then
+  Smart.setNativeRaid(true,data,false)
+ end
 end
 
 function Smart.recordReplay(attempt,payload)
@@ -1076,7 +1102,7 @@ local function syncSettings(data)
 	if isEnabled("Story") and (data.storyAuto == true or data.storyAuto == "repeat") then
 		fireRemote("Setting", "storyAuto", false)
 	end
- if isEnabled("Raid") and (data.raidAuto==true)~=(Smart.nativeDesired==true) then
+ if isEnabled("Raid") and Smart.nativeSetting(data)~=(Smart.nativeDesired==true) then
   Smart.setNativeRaid(Smart.nativeDesired==true,data,false)
  end
 	if isEnabled("Boss Rush") and data.opts and data.opts.rushAuto ~= true then
@@ -2996,7 +3022,7 @@ function Smart.keepNativeRaid(attempt)
  if not apl.alive or not isEnabled("Raid") or not isEnabled("Farm Efficiency")
   or os.clock()>=(attempt.nativeUntil or 0) then return false end
  local data=getData()
- if not data or not data.raidAuto or not attempt.team or not readyRaid(targetRoster(data))
+ if not data or Smart.nativeSetting(data)~=true or not attempt.team or not readyRaid(targetRoster(data))
   or not sameTeam(data.team or {},attempt.team)
   or not sameTeam(selectMetaTeam(data,true),attempt.team) then return false end
  if isEnabled("Gear") then
@@ -3019,7 +3045,7 @@ local function tryRaid(data)
  local r=raidProgress
  if r.active or r.needsLeave or r.awaitNative then return false end
  -- Disable any previously enabled repeat before changing lineup or equipment.
- if data.raidAuto==true or Smart.nativeDesired==true then
+ if Smart.nativeSetting(data)==true or Smart.nativeDesired==true then
   data=Smart.setNativeRaid(false,data,true)
   if not data then return true end
  end
@@ -3071,15 +3097,13 @@ local function tryRaid(data)
  end
  local boss=Modules.Raid.BossKey
  if not boss then return abort() end
- -- Only the stable winner of actual gems/hour comparisons may auto-repeat.
- -- A periodic maintenance break gives the existing upgrade/pet/trait loops
- -- a chance to run, even if the game keeps winning every Raid.
- local native=false
- local desired=kind=="farm"
- local confirmed=Smart.setNativeRaid(desired,data,true)
- if desired and confirmed then native=true
- elseif not confirmed then
-  if not Smart.setNativeRaid(false,nil,true) then return abort() end
+ -- Turn ON the game's Auto Raid for EVERY Smart Farm Raid, including
+ -- challenges and sampling. The result handler still decides whether the
+ -- same difficulty may repeat or must stop before the next selection.
+ -- Do not give up if the server only accepts the toggle once combat starts.
+ local native=true
+ if not Smart.setNativeRaid(true,data,true) then
+  log("Auto Raid ON not yet acknowledged; retry during battle")
  end
  if kind=="sample" then r.probes=(r.probes or 0)+1 end
  local createRes=invokeRemote("Raid","create",diff,boss)
@@ -3093,7 +3117,13 @@ local function tryRaid(data)
  local startRes=invokeRemote("Raid","start")
  if startRes and startRes.ok then
   -- Keep any higher-level loss while farming a lower difficulty.
-  if r.active==attempt then setMode("raid",20) end
+  if r.active==attempt then
+   setMode("raid",20)
+   -- Check again after the party is created and the fight has started.
+   if Smart.nativeSetting(getData())~=true then
+    Smart.setNativeRaid(true,nil,false)
+   end
+  end
   log("raid started:",boss,"difficulty",diff,kind)
   return true
  end
@@ -3175,6 +3205,37 @@ local function runModes(data)
 	Smart.tryEfficiency(cur)
 end
 
+function Smart.resumeTrackedRaid(raidUI)
+ local old=Smart.resumeCandidate
+ Smart.resumeCandidate=nil
+ if not old or not isEnabled("Raid") or raidProgress.active then return end
+ if not raidUI then
+  local ok,ui=pcall(function()
+   return require(ReplicatedStorage.Client.Screens).Use("RaidUI")
+  end)
+  if not ok then return end
+  raidUI=ui
+ end
+ local ok,party=pcall(function()
+  if not raidUI.InRaid() or not raidUI.Leading() then return nil end
+  return raidUI.Party()
+ end)
+ local data=getData()
+ if not ok or type(party)~="table" or party.state~="fight"
+  or tonumber(party.leader)~=LocalPlayer.UserId or party.boss~=old.boss
+  or tonumber(party.diff)~=old.diff or not data or type(old.team)~="table"
+  or not sameTeam(data.team or {},old.team)
+  or type(old.started)~="number" or os.clock()-old.started>MODE_TIMEOUTS.raid then return end
+ local attempt=table.clone(old)
+ attempt.native=true;attempt.nativeUntil=os.clock()+300
+ raidProgress.active=attempt;raidProgress.farmMode="raid"
+ Smart.farm.infPaused=true
+ setMode("raid",20)
+ Smart.setNativeRaid(true,data,false)
+ log("resumed tracked Raid; Auto Raid ON requested")
+end
+
+runChecked("resumeTrackedRaid",Smart.resumeTrackedRaid)
 -- Anti-idle is opt-in via Todo and disconnected by STOP. No identity changes.
 Smart.installAntiAfk()
 
@@ -3183,6 +3244,7 @@ while apl.alive do
 	Smart.tickFarm()
 	local data = getData()
 	if data then
+  runChecked("syncActiveRaidAuto", Smart.syncActiveRaidAuto, data)
 		runChecked("finishTutorial", finishTutorial, data)
 		if cooldownReady("settings", 30) then
 			runChecked("syncSettings", syncSettings, data)
